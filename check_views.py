@@ -34,6 +34,8 @@ CASES = [
     (eco.TicTacToeChallengeView, (1, 2, 3, 10)),
     (eco.PvpBlackjackView, (1, 10, 2, 3)),
     (eco.PvpBlackjackChallengeView, (1, 2, 3, 10)),
+    (eco.NitroView, (1, 2, 10)),
+    (eco.NitroFinishedView, ()),
 ]
 
 failed = 0
@@ -58,8 +60,8 @@ for cls, args in CASES:
 
 commands = eco.Economy.__cog_app_commands__
 print(f"\nКоманд в коге: {len(commands)}")
-if len(commands) != 33:
-    fail("ожидалось 33 команды — проверь декораторы/отступы")
+if len(commands) != 34:
+    fail("ожидалось 34 команды — проверь декораторы/отступы")
 
 if "баланс" not in eco.Economy.balance.description.lower():
     fail(f"кодировка: {eco.Economy.balance.description!r}")

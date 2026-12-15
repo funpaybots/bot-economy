@@ -203,6 +203,227 @@ for view_name in ("PvpBlackjackView", "PvpBlackjackChallengeView"):
 challenge = eco.PvpBlackjackChallengeView(1, 111, 222, 10)
 check("pvp challenge two buttons", len(challenge.children) == 2)
 
+# ── Ни́тро-лотерея (сетка 10×10) ───────────────────────────────────────────────
+
+import re  # noqa: E402
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _plain(text):
+    return _ANSI.sub("", text)
+
+
+layout = eco._nitro_layout()
+check("nitro layout has 100 unique numbers", len(layout) == 100 and sorted(layout) == list(range(1, 101)))
+
+grid = eco._nitro_grid_ansi(layout)
+grid_lines = grid.split("\n")
+check("nitro grid is ansi block", grid_lines[0] == "```ansi" and grid_lines[-1] == "```")
+check("nitro grid 10 rows", len(grid_lines) == 12, str(len(grid_lines)))
+check(
+    "nitro grid aligned",
+    all(len(_plain(line)) == 39 for line in grid_lines[1:-1]),
+    str([len(_plain(line)) for line in grid_lines[1:-1]]),
+)
+check(
+    "nitro grid cell width",
+    all(len(line) == 39 for line in _plain("\n".join(grid_lines[1:-1])).split("\n")),
+)
+grid_numbers = sorted(int(x) for x in _plain("\n".join(grid_lines[1:-1])).split())
+check("nitro grid shows 1..100", grid_numbers == list(range(1, 101)))
+
+lobby_grid = eco._nitro_grid_ansi(layout, marked={93})
+check("nitro lobby marks ticket cyan", "\u001b[1;36m 93\u001b[0m" in lobby_grid)
+check("nitro lobby leaves others plain", "\u001b[0;90m" not in lobby_grid)
+
+final_grid = eco._nitro_grid_ansi(layout, drawn={1, 2, 3}, winner=93)
+check("nitro winner green", "\u001b[1;30;42m 93\u001b[0m" in final_grid)
+check(
+    "nitro eliminated grey",
+    all(f"\u001b[0;90m{n:>3}\u001b[0m" in final_grid for n in (1, 2, 3)),
+)
+check("nitro survivors white", "\u001b[1;37m" in final_grid)
+check("nitro winner not grey", "\u001b[0;90m 93\u001b[0m" not in final_grid)
+
+tickets = [
+    {"no": 1, "user_id": 11, "number": 93},
+    {"no": 2, "user_id": 22, "number": 75},
+]
+order = list(range(1, 101))
+order.remove(75)
+order.insert(0, 75)
+winner, drawn = eco._nitro_resolve(tickets, order)
+check("nitro last ticket wins", winner["number"] == 93, str(winner))
+check("nitro loser drawn, winner stays", 75 in drawn and 93 not in drawn)
+check("nitro stops once one ticket left", len(drawn) == 1, str(len(drawn)))
+
+order2 = [1, 2, 3, 75] + [n for n in range(4, 101) if n not in (75, 93)]
+winner2, drawn2 = eco._nitro_resolve(tickets, order2)
+check(
+    "nitro crosses empty cells too",
+    winner2["number"] == 93 and drawn2 == {1, 2, 3, 75},
+    str(sorted(drawn2)),
+)
+
+solo, solo_drawn = eco._nitro_resolve([tickets[0]], list(range(1, 101)))
+check("nitro solo ticket instant win", solo is tickets[0] and solo_drawn == set())
+none_winner, none_drawn = eco._nitro_resolve([], list(range(1, 101)))
+check("nitro empty tickets safe", none_winner is None and none_drawn == set())
+
+# Честность: каждый билет равновероятен.
+_state = eco.random.getstate()
+eco.random.seed(7)
+try:
+    def _nitro_wins(count, trials=4000):
+        ts = [
+            {"no": i + 1, "user_id": 200 + i, "number": 10 * (i + 1)}
+            for i in range(count)
+        ]
+        wins = [0] * count
+        for _ in range(trials):
+            draw = list(range(1, 101))
+            eco.random.shuffle(draw)
+            w, _d = eco._nitro_resolve(ts, draw)
+            wins[w["no"] - 1] += 1
+        return wins
+
+    wins4 = _nitro_wins(4)
+finally:
+    eco.random.setstate(_state)
+check("nitro tickets equal odds", all(abs(w - 1000) < 150 for w in wins4), str(wins4))
+
+
+class _NitroResp:
+    def __init__(self):
+        self.kw = None
+        self.sent = []
+
+    async def edit_message(self, **kw):
+        self.kw = kw
+
+    async def send_message(self, content=None, **kw):
+        if content is not None:
+            kw["content"] = content
+        self.sent.append(kw)
+
+
+class _NitroUser:
+    def __init__(self, uid, name=None):
+        self.id = uid
+        self.display_name = name or f"u{uid}"
+
+
+class _NitroInter:
+    def __init__(self, uid, name=None):
+        self.user = _NitroUser(uid, name)
+        self.response = _NitroResp()
+
+
+async def _nitro_call(item, inter):
+    await item.callback(inter)
+
+
+# Хозяин уже оплатил первый билет, гость покупает второй кнопкой.
+eco.save(eco.ECONOMY_FILE, {"7": {"11": {"balance": 100}, "22": {"balance": 100}, "33": {"balance": 100}}})
+ecodata, host_acc = eco._acc(7, 11)
+host_acc["balance"] -= 30
+eco.save(eco.ECONOMY_FILE, ecodata)
+nv = eco.NitroView(7, 11, 30)
+t1 = nv.grant_ticket(11, "host")
+check("nitro ticket no 1", t1["no"] == 1 and 1 <= t1["number"] <= 100)
+inter22 = _NitroInter(22, "guest")
+asyncio.run(_nitro_call(nv.take, inter22))
+check("nitro guest buys ticket", len(nv.tickets) == 2 and nv.tickets[1]["user_id"] == 22)
+check("nitro ticket numbers unique", len({t["number"] for t in nv.tickets}) == 2)
+check(
+    "nitro guest charged",
+    eco.load(eco.ECONOMY_FILE, {})["7"]["22"]["balance"] == 70,
+    str(eco.load(eco.ECONOMY_FILE, {})["7"]["22"]["balance"]),
+)
+check("nitro lobby embed shows ticket", "<@22>" in nv.render_embed().description)
+check("nitro lobby embed shows bank", "60" in nv.render_embed().description)
+
+# Чужой не может запустить или отменить.
+inter33 = _NitroInter(33)
+asyncio.run(_nitro_call(nv.draw, inter33))
+check("nitro non-host cannot draw", nv.state == "lobby" and "хозяин" in inter33.response.sent[-1]["content"])
+asyncio.run(_nitro_call(nv.cancel, inter33))
+check("nitro non-host cannot cancel", nv.state == "lobby")
+
+# Хозяин запускает розыгрыш.
+inter11 = _NitroInter(11, "host")
+asyncio.run(_nitro_call(nv.draw, inter11))
+check("nitro draw finishes", nv.state == "done" and nv.winner is not None)
+kw = inter11.response.kw or {}
+check("nitro draw edits with final view", isinstance(kw.get("view"), eco.NitroFinishedView))
+check("nitro draw pings winner", f"<@{nv.winner['user_id']}>" in (kw.get("content") or ""))
+check("nitro final embed shows winner", f"Победитель — <@{nv.winner['user_id']}>" in kw["embed"].description)
+check("nitro final embed highlights number", f"\u001b[1;30;42m{nv.winner['number']:>3}\u001b[0m" in kw["embed"].description)
+saved = eco.load(eco.ECONOMY_FILE, {}).get("7", {})
+w_id, l_id = ("11", "22") if nv.winner["user_id"] == 11 else ("22", "11")
+check("nitro winner takes pot", saved[w_id]["balance"] == 130, str(saved[w_id]["balance"]))
+check("nitro loser loses ticket", saved[l_id]["balance"] == 70, str(saved[l_id]["balance"]))
+check(
+    "nitro game counted for both",
+    saved["11"]["today"]["games"] == 1 and saved["22"]["today"]["games"] == 1,
+)
+check("nitro draw after finish rejected", nv.state == "done")
+
+# Таймаут после розыгрыша ничего не возвращает (вью уже остановлена).
+asyncio.run(nv.on_timeout())
+saved_after = eco.load(eco.ECONOMY_FILE, {})["7"]
+check("nitro timeout after done no refund", saved_after[w_id]["balance"] == 130)
+
+# Отмена хозяином возвращает монеты.
+eco.save(eco.ECONOMY_FILE, {"8": {"11": {"balance": 100}, "22": {"balance": 100}}})
+data8, acc11 = eco._acc(8, 11)
+acc11["balance"] -= 30
+eco.save(eco.ECONOMY_FILE, data8)
+cv = eco.NitroView(8, 11, 30)
+cv.grant_ticket(11, "host")
+asyncio.run(_nitro_call(cv.take, _NitroInter(22, "guest")))
+asyncio.run(_nitro_call(cv.cancel, _NitroInter(11, "host")))
+check("nitro cancel state", cv.state == "cancelled")
+saved8 = eco.load(eco.ECONOMY_FILE, {})["8"]
+check(
+    "nitro cancel refunds all",
+    saved8["11"]["balance"] == 100 and saved8["22"]["balance"] == 100,
+    f"{saved8['11']['balance']}/{saved8['22']['balance']}",
+)
+
+# Таймаут лобби возвращает монеты.
+eco.save(eco.ECONOMY_FILE, {"9": {"11": {"balance": 100}, "22": {"balance": 100}}})
+data9, acc11 = eco._acc(9, 11)
+acc11["balance"] -= 30
+eco.save(eco.ECONOMY_FILE, data9)
+tv = eco.NitroView(9, 11, 30)
+tv.grant_ticket(11, "host")
+asyncio.run(_nitro_call(tv.take, _NitroInter(22, "guest")))
+asyncio.run(tv.on_timeout())
+saved9 = eco.load(eco.ECONOMY_FILE, {})["9"]
+check("nitro timeout refunds all", saved9["11"]["balance"] == 100 and saved9["22"]["balance"] == 100)
+check("nitro timeout disables buttons", all(c.disabled for c in tv.children))
+
+# Не хватает денег на билет.
+eco.save(eco.ECONOMY_FILE, {"10": {"11": {"balance": 100}, "22": {"balance": 10}}})
+data10, acc11 = eco._acc(10, 11)
+acc11["balance"] -= 30
+eco.save(eco.ECONOMY_FILE, data10)
+pv = eco.NitroView(10, 11, 30)
+pv.grant_ticket(11, "host")
+inter_broke = _NitroInter(22)
+asyncio.run(_nitro_call(pv.take, inter_broke))
+check("nitro broke user refused", len(pv.tickets) == 1 and bool(inter_broke.response.sent))
+check("nitro broke balance untouched", eco.load(eco.ECONOMY_FILE, {})["10"]["22"]["balance"] == 10)
+
+# Хозяину не дать разыграть с одним билетом.
+inter_solo = _NitroInter(11)
+asyncio.run(_nitro_call(pv.draw, inter_solo))
+check("nitro needs two tickets", pv.state == "lobby" and bool(inter_solo.response.sent))
+check("nitro view three buttons", len(nv.children) == 3)
+check("nitro registered command", "nitro" in {c.name for c in eco.Economy.__cog_app_commands__})
+
 print()
 if failed:
     print(f"FAIL: провалов {failed}")

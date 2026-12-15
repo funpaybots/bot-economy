@@ -1059,6 +1059,7 @@ class Economy(commands.Cog):
             "📈 **/highlow ставка** — угадай, выше или ниже следующая карта\n\n"
             "⚔️ **/duel @ник ставка** — дуэль, победитель забирает банк\n"
             "⭕ **/ttt @ник ставка** — крестики-нолики, победитель забирает банк\n"
+            "🎁 **/nitro ставка** — лотерея на сетке 10×10: билеты разбирают участники, чей билет остался последним — забрал банк\n"
             "🎁 **/case** — кейс за монеты, внутри до x10\n"
             "🕵️ **/rob @ник** — ограбление, шанс 40%",
         )
@@ -1243,6 +1244,15 @@ class Economy(commands.Cog):
             f"{opponent.mention}, принимаешь?",
         )
         await interaction.response.send_message(embed=e, view=view)
+
+    @app_commands.command(
+        name="nitro",
+        description="Дискорд Ни́тро: лотерея на сетке 10×10, победитель забирает банк",
+    )
+    @app_commands.describe(bet="Цена одного билета")
+    @eco_only
+    async def nitro(self, interaction: discord.Interaction, bet: app_commands.Range[int, 1]):
+        await play_nitro(interaction, bet)
 
     # ── Магазин: настройка ────────────────────────────────────────────────
 
@@ -2888,6 +2898,297 @@ class TicTacToeChallengeView(TimeoutView):
         await interaction.response.edit_message(
             embed=_embed("⭕ Вызов отменён", f"{interaction.user.mention} отказался."), view=None
         )
+
+
+# ── Ни́тро-лотерея (сетка 10×10) ───────────────────────────────────────────────
+
+NITRO_ROWS = 10
+NITRO_COLS = 10
+NITRO_CELLS = NITRO_ROWS * NITRO_COLS
+NITRO_MIN_TICKETS = 2
+NITRO_LOBBY_SECONDS = 180
+
+# ANSI-цвета Discord (```ansi): серый — вычеркнут, белый — ещё в игре,
+# зелёный фон — победитель, бирюзовый — занятый билет в лобби.
+NITRO_ELIM = "0;90"
+NITRO_ALIVE = "1;37"
+NITRO_WINNER = "1;30;42"
+NITRO_TICKET = "1;36"
+
+
+def _nitro_layout() -> list:
+    """Случайная раскладка чисел 1..100 по клеткам сетки 10×10."""
+    numbers = list(range(1, NITRO_CELLS + 1))
+    random.shuffle(numbers)
+    return numbers
+
+
+def _nitro_grid_ansi(layout, drawn=None, winner=None, marked=None) -> str:
+    """Сетка чисел для ANSI-блока Discord.
+
+    В лобби бирюзовым подсвечены занятые билеты. В финале серые клетки
+    вычеркнуты, победитель на зелёном фоне, остальные живые — белые.
+    """
+    drawn = drawn or set()
+    marked = marked or set()
+    lines = []
+    for row in range(NITRO_ROWS):
+        cells = []
+        for num in layout[row * NITRO_COLS:(row + 1) * NITRO_COLS]:
+            text = f"{num:>3}"
+            if winner is not None:
+                if num == winner:
+                    cells.append(f"\u001b[{NITRO_WINNER}m{text}\u001b[0m")
+                elif num in drawn:
+                    cells.append(f"\u001b[{NITRO_ELIM}m{text}\u001b[0m")
+                else:
+                    cells.append(f"\u001b[{NITRO_ALIVE}m{text}\u001b[0m")
+            elif num in marked:
+                cells.append(f"\u001b[{NITRO_TICKET}m{text}\u001b[0m")
+            else:
+                cells.append(text)
+        lines.append(" ".join(cells))
+    return "```ansi\n" + "\n".join(lines) + "\n```"
+
+
+def _nitro_resolve(tickets, draw_order):
+    """Тянет числа по одному, пока не останется ровно один билет.
+
+    tickets — список билетов с полем 'number'; draw_order — перемешанные
+    числа 1..100. Возвращает (билет-победитель, множество вычеркнутых чисел).
+    Каждый билет равновероятен: всё решает порядок его числа в перемешке.
+    """
+    if not tickets:
+        return None, set()
+    remaining = {t["number"] for t in tickets}
+    drawn = set()
+    if len(remaining) <= 1:
+        return tickets[0], drawn
+    for num in draw_order:
+        drawn.add(num)
+        remaining.discard(num)
+        if len(remaining) == 1:
+            break
+    winner_number = next(iter(remaining))
+    winner = next(t for t in tickets if t["number"] == winner_number)
+    return winner, drawn
+
+
+class NitroFinishedView(discord.ui.View):
+    """Плашка «Завершено» под итоговой сеткой — как в оригинале."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.add_item(
+            discord.ui.Button(
+                label="Завершено",
+                emoji="🎁",
+                style=discord.ButtonStyle.secondary,
+                disabled=True,
+            )
+        )
+
+
+class NitroView(TimeoutView):
+    """Лотерея на сетке 10×10: участники разбирают билеты, хозяин запускает розыгрыш."""
+
+    def __init__(self, guild_id: int, host_id: int, bet: int, layout=None):
+        super().__init__(timeout=NITRO_LOBBY_SECONDS)
+        self.guild_id = guild_id
+        self.host_id = host_id
+        self.bet = bet
+        self.layout = layout if layout is not None else _nitro_layout()
+        self.tickets = []
+        self.state = "lobby"
+        self.drawn = set()
+        self.winner = None
+        self.winner_balance = None
+        self.message = None
+
+    def pot(self) -> int:
+        return self.bet * len(self.tickets)
+
+    def claimed_numbers(self) -> set:
+        return {t["number"] for t in self.tickets}
+
+    def grant_ticket(self, user_id: int, name: str):
+        """Выдаёт следующий билет на случайное свободное число сетки.
+
+        Монеты списывает вызывающий код — зарядка и билет идут без await.
+        """
+        taken = self.claimed_numbers()
+        free = [n for n in range(1, NITRO_CELLS + 1) if n not in taken]
+        if not free:
+            return None
+        ticket = {
+            "no": len(self.tickets) + 1,
+            "user_id": user_id,
+            "name": name,
+            "number": random.choice(free),
+        }
+        self.tickets.append(ticket)
+        return ticket
+
+    def refund_all(self) -> None:
+        """Возвращает стоимость всех билетов их владельцам."""
+        if not self.tickets:
+            return
+        data = load(ECONOMY_FILE, {})
+        for ticket in self.tickets:
+            acc = _acc_from(data, self.guild_id, ticket["user_id"])
+            acc["balance"] += self.bet
+        save(ECONOMY_FILE, data)
+
+    def settle(self):
+        """Разыгрывает банк: тянем числа, пока не останется один билет."""
+        self.state = "done"
+        winner, drawn = _nitro_resolve(self.tickets, _nitro_layout())
+        self.winner = winner
+        self.drawn = drawn
+        data = load(ECONOMY_FILE, {})
+        w_acc = _acc_from(data, self.guild_id, winner["user_id"])
+        w_acc["balance"] += self.pot()
+        self.winner_balance = w_acc["balance"]
+        for uid in {t["user_id"] for t in self.tickets}:
+            _bump(_acc_from(data, self.guild_id, uid), "games")
+        save(ECONOMY_FILE, data)
+        return winner
+
+    def render_embed(self) -> discord.Embed:
+        cur = _currency(self.guild_id)
+        if self.state == "done" and self.winner is not None:
+            w = self.winner
+            body = (
+                f"## Победитель — <@{w['user_id']}> · билет {w['no']} · число {w['number']}\n\n"
+                f"{_nitro_grid_ansi(self.layout, drawn=self.drawn, winner=w['number'])}\n\n"
+                f"Забрал банк **{_fmt(self.pot())} {cur}** · билетов: **{len(self.tickets)}**"
+            )
+            e = _embed("🎁 Дискорд Ни́тро", body)
+            e.color = 0x57F287
+            return e
+
+        marked = self.claimed_numbers()
+        rows = [
+            f"`#{t['no']}` <@{t['user_id']}> — число **{t['number']}**"
+            for t in self.tickets[:15]
+        ]
+        if len(self.tickets) > 15:
+            rows.append(f"…и ещё **{len(self.tickets) - 15}** билетов")
+        tickets_text = "\n".join(rows) if rows else "билетов пока нет"
+        body = (
+            f"**Билет: {_fmt(self.bet)} {cur}** · банк: **{_fmt(self.pot())} {cur}** · "
+            f"билетов: **{len(self.tickets)}/{NITRO_CELLS}**\n"
+            f"{_nitro_grid_ansi(self.layout, marked=marked)}\n"
+            f"{tickets_text}\n\n"
+            f"🎟 **Взять билет** — случайное свободное число закрепится за тобой "
+            f"(бирюзовые клетки).\n"
+            f"🎲 **Разыграть** — хозяин стола <@{self.host_id}>; нужно хотя бы "
+            f"{NITRO_MIN_TICKETS} билета.\n"
+            f"Бот тянет числа, пока не останется один билет, — его владелец забирает банк."
+        )
+        return _embed("🎁 Дискорд Ни́тро", body)
+
+    @discord.ui.button(label="Взять билет", emoji="🎟", style=discord.ButtonStyle.success, row=0)
+    async def take(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.state != "lobby":
+            await interaction.response.send_message("Стол уже закрыт.", ephemeral=True)
+            return
+        if len(self.tickets) >= NITRO_CELLS:
+            await interaction.response.send_message(
+                f"Все {NITRO_CELLS} билетов разобраны — хозяин, жми «Разыграть».", ephemeral=True
+            )
+            return
+        cur = _currency(self.guild_id)
+        data, acc = _acc(self.guild_id, interaction.user.id)
+        if acc["balance"] < self.bet:
+            await interaction.response.send_message(
+                f"Не хватает на билет: нужно {_fmt(self.bet)} {cur}, "
+                f"у тебя {_fmt(acc['balance'])} {cur}.",
+                ephemeral=True,
+            )
+            return
+        acc["balance"] -= self.bet
+        save(ECONOMY_FILE, data)
+        self.grant_ticket(
+            interaction.user.id,
+            getattr(interaction.user, "display_name", str(interaction.user.id)),
+        )
+        await interaction.response.edit_message(embed=self.render_embed(), view=self)
+
+    @discord.ui.button(label="Разыграть", emoji="🎲", style=discord.ButtonStyle.primary, row=0)
+    async def draw(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.state != "lobby":
+            await interaction.response.send_message("Розыгрыш уже прошёл.", ephemeral=True)
+            return
+        if interaction.user.id != self.host_id:
+            await interaction.response.send_message(
+                "Разыграть может только хозяин стола.", ephemeral=True
+            )
+            return
+        if len(self.tickets) < NITRO_MIN_TICKETS:
+            await interaction.response.send_message(
+                f"Нужно хотя бы {NITRO_MIN_TICKETS} билета — позови кого-нибудь "
+                f"или купи второй.",
+                ephemeral=True,
+            )
+            return
+        winner = self.settle()
+        self.stop()
+        await interaction.response.edit_message(
+            content=f"🎉 <@{winner['user_id']}>",
+            embed=self.render_embed(),
+            view=NitroFinishedView(),
+        )
+
+    @discord.ui.button(label="Отмена", emoji="❌", style=discord.ButtonStyle.secondary, row=0)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.state != "lobby":
+            await interaction.response.send_message("Стол уже закрыт.", ephemeral=True)
+            return
+        if interaction.user.id != self.host_id:
+            await interaction.response.send_message(
+                "Отменить может только хозяин стола.", ephemeral=True
+            )
+            return
+        self.state = "cancelled"
+        self.refund_all()
+        self.stop()
+        await interaction.response.edit_message(
+            embed=_embed("🎁 Дискорд Ни́тро", "Розыгрыш отменён — монеты за билеты вернулись."),
+            view=None,
+        )
+
+    async def on_timeout(self):
+        if self.state != "lobby":
+            return
+        self.state = "timeout"
+        self.refund_all()
+        for child in self.children:
+            child.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(
+                    embed=_embed("🎁 Дискорд Ни́тро", "Время вышло — монеты за билеты вернулись."),
+                    view=None,
+                )
+            except discord.HTTPException:
+                pass
+
+
+async def play_nitro(interaction: discord.Interaction, bet: int):
+    if not await GameBase._check_bet(interaction, bet):
+        return
+    guild = interaction.guild
+    data, acc = _acc(guild.id, interaction.user.id)
+    acc["balance"] -= bet
+    save(ECONOMY_FILE, data)
+    view = NitroView(guild.id, interaction.user.id, bet)
+    view.grant_ticket(
+        interaction.user.id,
+        getattr(interaction.user, "display_name", str(interaction.user.id)),
+    )
+    await interaction.response.send_message(embed=view.render_embed(), view=view)
+    view.message = await interaction.original_response()
 
 
 async def setup(bot: commands.Bot):

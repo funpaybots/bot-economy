@@ -4,6 +4,7 @@
 
 import asyncio
 import datetime
+import io
 import logging
 import random
 import re
@@ -3010,6 +3011,87 @@ def _nitro_grid_ansi(layout, drawn=None, winner=None) -> str:
     return "```ansi\n" + "\n".join(lines) + "\n```"
 
 
+NITRO_IMAGE_NAME = "nitro_grid.png"
+NITRO_IMG_CELL_W = 60
+NITRO_IMG_CELL_H = 46
+NITRO_IMG_GAP = 8
+NITRO_IMG_PAD = 26
+NITRO_IMG_HEADER = 88
+
+
+def _nitro_font(size: int):
+    """Жирный шрифт для картинки: что найдётся в системе, то и ладно."""
+    from PIL import ImageFont
+
+    for name in (
+        "DejaVuSans-Bold.ttf",
+        "Arial Bold.ttf",
+        "arialbd.ttf",
+        "LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+    ):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _nitro_render_png(layout, drawn=None, winner=None) -> bytes:
+    """Сетка 10×10 PNG-картинкой: тёмно-фиолетовая карточка с шапкой,
+    светлые живые клетки, серые перечёркнутые промахи, зелёная клетка
+    победителя. Бросает ImportError, если Pillow нет."""
+    from PIL import Image, ImageDraw
+
+    drawn = drawn or set()
+    gap, cw, ch = NITRO_IMG_GAP, NITRO_IMG_CELL_W, NITRO_IMG_CELL_H
+    pad, header = NITRO_IMG_PAD, NITRO_IMG_HEADER
+    board_w = NITRO_COLS * cw + (NITRO_COLS - 1) * gap
+    board_h = NITRO_ROWS * ch + (NITRO_ROWS - 1) * gap
+    width = pad * 2 + board_w
+    height = header + board_h + pad
+
+    img = Image.new("RGB", (width, height), "#160C30")
+    draw = ImageDraw.Draw(img)
+    top_rgb, bot_rgb = (46, 22, 96), (16, 9, 36)
+    for y in range(height):
+        t = y / max(1, height - 1)
+        rgb = tuple(int(top_rgb[i] + (bot_rgb[i] - top_rgb[i]) * t) for i in range(3))
+        draw.line([(0, y), (width, y)], fill=rgb)
+
+    title_font = _nitro_font(34)
+    num_font = _nitro_font(24)
+    draw.text((width // 2, 42), "✦  DISCORD NITRO  ✦", font=title_font, fill=(245, 225, 255), anchor="mm")
+    draw.line([(pad, header - 20), (width - pad, header - 20)], fill=(150, 92, 246), width=2)
+
+    for row in range(NITRO_ROWS):
+        for col in range(NITRO_COLS):
+            num = layout[row * NITRO_COLS + col]
+            x = pad + col * (cw + gap)
+            y = header + row * (ch + gap)
+            box = (x, y, x + cw, y + ch)
+            cx, cy = x + cw / 2, y + ch / 2
+            if winner is not None and num == winner:
+                draw.rounded_rectangle(box, radius=9, fill=(47, 211, 116), outline=(170, 255, 200), width=3)
+                draw.text((cx, cy), str(num), font=num_font, fill=(6, 48, 24), anchor="mm")
+            elif num in drawn:
+                draw.rounded_rectangle(box, radius=9, fill=(56, 50, 78), outline=(84, 77, 112), width=1)
+                draw.line([(x + 11, y + 10), (x + cw - 11, y + ch - 10)], fill=(118, 111, 148), width=3)
+                draw.text((cx, cy), str(num), font=num_font, fill=(172, 166, 196), anchor="mm")
+            else:
+                draw.rounded_rectangle(box, radius=9, fill=(243, 238, 255), outline=(203, 184, 255), width=1)
+                draw.text((cx, cy), str(num), font=num_font, fill=(43, 27, 74), anchor="mm")
+
+    out = io.BytesIO()
+    img.save(out, format="PNG", optimize=True)
+    return out.getvalue()
+
+
 def _nitro_voice_seconds(guild_id: int, user_id: int) -> float:
     """Сколько сегодня человек просидел в войсе с включённым микро.
 
@@ -3089,41 +3171,70 @@ class NitroView(TimeoutView):
             acc["balance"] += self.bet
         save(ECONOMY_FILE, data)
 
-    def render_embed(self) -> discord.Embed:
+    def render(self):
+        """Собирает (embed, files): сетка PNG-картинкой, а если Pillow нет —
+        запасной вариант текстовой ANSI-доской прямо в описании."""
         cur = _currency(self.guild_id)
         if self.state == "done" and self.winner is not None:
             w = self.winner
-            body = (
-                f"## 🏆 Победитель — <@{w['user_id']}> · попытка {w['no']} · число {w['number']}\n\n"
-                f"{_nitro_grid_ansi(self.layout, drawn=self.drawn, winner=w['number'])}\n\n"
-                f"💰 Забрал банк **{_fmt(self.pot())} {cur}** · попыток: **{len(self.guesses)}**"
+            head = f"## 🏆 Победитель — <@{w['user_id']}> · попытка {w['no']} · число {w['number']}\n\n"
+            tail = f"\n\n💰 Забрал банк **{_fmt(self.pot())} {cur}** · попыток: **{len(self.guesses)}**"
+            color = 0x57F287
+            footer = "Дискорд Ни́тро · сетка 10×10 · Завершено"
+            grid_drawn, grid_winner = self.drawn, w["number"]
+        else:
+            rows = [
+                f"`#{g['no']}` <@{g['user_id']}> — число **{g['number']}**"
+                for g in self.guesses[-15:]
+            ]
+            if len(self.guesses) > 15:
+                rows.insert(0, f"…и ещё **{len(self.guesses) - 15}** попыток")
+            tries_text = "\n".join(rows) if rows else "попыток пока нет — будь первым"
+            head = (
+                f"**Попытка: {_fmt(self.bet)} {cur}** · банк: **{_fmt(self.pot())} {cur}** · "
+                f"попыток: **{len(self.guesses)}/{NITRO_CELLS}**\n\n"
             )
-            e = _embed("🎁 Дискорд Ни́тро", body)
-            e.color = 0x57F287
-            e.set_footer(text="Дискорд Ни́тро · сетка 10×10 · Завершено")
-            return e
+            tail = (
+                f"\n\n{tries_text}\n\n"
+                f"🎯 **Угадать число** — введи клетку с сетки. Не угадал — клетка серая "
+                f"и вычёркивается, угадал — зелёная и забираешь банк.\n"
+                f"Допуск: **30 минут** в войсе с включённым микро за сегодня.\n"
+                f"Хозяин стола <@{self.host_id}> может закрыть стол кнопкой ❌ — попытки вернутся."
+            )
+            color = 0x9B59B6
+            footer = "Дискорд Ни́тро · сетка 10×10 · призовой банк"
+            grid_drawn, grid_winner = self.drawn, None
 
-        rows = [
-            f"`#{g['no']}` <@{g['user_id']}> — число **{g['number']}**"
-            for g in self.guesses[-15:]
-        ]
-        if len(self.guesses) > 15:
-            rows.insert(0, f"…и ещё **{len(self.guesses) - 15}** попыток")
-        tries_text = "\n".join(rows) if rows else "попыток пока нет — будь первым"
-        body = (
-            f"**Попытка: {_fmt(self.bet)} {cur}** · банк: **{_fmt(self.pot())} {cur}** · "
-            f"попыток: **{len(self.guesses)}/{NITRO_CELLS}**\n"
-            f"{_nitro_grid_ansi(self.layout, drawn=self.drawn)}\n"
-            f"{tries_text}\n\n"
-            f"🎯 **Угадать число** — введи клетку с сетки. Не угадал — клетка серая "
-            f"и вычёркивается, угадал — зелёная и забираешь банк.\n"
-            f"Допуск: **30 минут** в войсе с включённым микро за сегодня.\n"
-            f"Хозяин стола <@{self.host_id}> может закрыть стол кнопкой ❌ — попытки вернутся."
-        )
+        png = None
+        try:
+            png = _nitro_render_png(self.layout, drawn=grid_drawn, winner=grid_winner)
+        except Exception:
+            log.exception("Ни́тро: картинка сетки не собралась — рисую ANSI-доску")
+
+        files = []
+        if png is not None:
+            body = head + tail.lstrip("\n")
+        else:
+            body = head + _nitro_grid_ansi(self.layout, drawn=grid_drawn, winner=grid_winner) + tail
         e = _embed("🎁 Дискорд Ни́тро", body)
-        e.color = 0x9B59B6
-        e.set_footer(text="Дискорд Ни́тро · сетка 10×10 · призовой банк")
-        return e
+        e.color = color
+        e.set_footer(text=footer)
+        if png is not None:
+            e.set_image(url=f"attachment://{NITRO_IMAGE_NAME}")
+            files.append(discord.File(io.BytesIO(png), filename=NITRO_IMAGE_NAME))
+        return e, files
+
+    def render_embed(self) -> discord.Embed:
+        return self.render()[0]
+
+    async def _edit_card(self, interaction: discord.Interaction, content=None, finished=False):
+        embed, files = self.render()
+        kw = {"embed": embed, "view": NitroFinishedView() if finished else self}
+        if content is not None:
+            kw["content"] = content
+        if files:
+            kw["attachments"] = files
+        await interaction.response.edit_message(**kw)
 
     async def _open_modal_if_allowed(self, interaction: discord.Interaction):
         guild_id = self.guild_id
@@ -3186,6 +3297,7 @@ class NitroView(TimeoutView):
         await interaction.response.edit_message(
             embed=_embed("🎁 Дискорд Ни́тро", "Розыгрыш закрыт — монеты за попытки вернулись."),
             view=None,
+            attachments=[],
         )
 
     async def submit_guess(self, interaction: discord.Interaction, raw):
@@ -3247,13 +3359,9 @@ class NitroView(TimeoutView):
 
         if hit:
             self.stop()
-            await interaction.response.edit_message(
-                content=f"🎉 <@{uid}>",
-                embed=self.render_embed(),
-                view=NitroFinishedView(),
-            )
+            await self._edit_card(interaction, content=f"🎉 <@{uid}>", finished=True)
             return
-        await interaction.response.edit_message(embed=self.render_embed(), view=self)
+        await self._edit_card(interaction)
 
     async def on_timeout(self):
         if self.state != "open":
@@ -3267,6 +3375,7 @@ class NitroView(TimeoutView):
                 await self.message.edit(
                     embed=_embed("🎁 Дискорд Ни́тро", "Время вышло — монеты за попытки вернулись."),
                     view=None,
+                    attachments=[],
                 )
             except discord.HTTPException:
                 pass
@@ -3277,7 +3386,8 @@ async def play_nitro(interaction: discord.Interaction, bet: int):
         return
     guild = interaction.guild
     view = NitroView(guild.id, interaction.user.id, bet)
-    await interaction.response.send_message(embed=view.render_embed(), view=view)
+    embed, files = view.render()
+    await interaction.response.send_message(embed=embed, view=view, files=files)
     view.message = await interaction.original_response()
 
 

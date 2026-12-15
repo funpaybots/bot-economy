@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import io
 import os
 import sys
 import tempfile
@@ -257,6 +258,49 @@ check(
 check("nitro survivors white", final_grid.count("\x1b[1;97m") == 96)
 check("nitro winner not grey", "\x1b[0;90;100m 93 \x1b[0m" not in final_grid)
 
+# ── PNG-картинка сетки (Pillow) ──────────────────────────────────────────────
+
+from PIL import Image as _PILImage  # noqa: E402
+
+png = eco._nitro_render_png(layout, drawn={14, 55, 70}, winner=93)
+check("nitro png magic", png[:8] == b"\x89PNG\r\n\x1a\n")
+img = _PILImage.open(io.BytesIO(png)).convert("RGB")
+expected_w = (
+    eco.NITRO_IMG_PAD * 2
+    + eco.NITRO_COLS * eco.NITRO_IMG_CELL_W
+    + (eco.NITRO_COLS - 1) * eco.NITRO_IMG_GAP
+)
+expected_h = (
+    eco.NITRO_IMG_HEADER
+    + eco.NITRO_ROWS * eco.NITRO_IMG_CELL_H
+    + (eco.NITRO_ROWS - 1) * eco.NITRO_IMG_GAP
+    + eco.NITRO_IMG_PAD
+)
+check("nitro png size", img.size == (expected_w, expected_h), str(img.size))
+
+
+def _nitro_px(image, num, dx, dy):
+    idx = layout.index(num)
+    row, col = divmod(idx, eco.NITRO_COLS)
+    x = eco.NITRO_IMG_PAD + col * (eco.NITRO_IMG_CELL_W + eco.NITRO_IMG_GAP) + dx
+    y = eco.NITRO_IMG_HEADER + row * (eco.NITRO_IMG_CELL_H + eco.NITRO_IMG_GAP) + dy
+    return image.getpixel((x, y))
+
+
+alive_px = _nitro_px(img, 42, 12, eco.NITRO_IMG_CELL_H - 12)
+check("nitro png alive cell light", all(c > 220 for c in alive_px), str(alive_px))
+drawn_px = _nitro_px(img, 14, 12, eco.NITRO_IMG_CELL_H - 12)
+check("nitro png drawn cell dark grey", all(40 <= c <= 110 for c in drawn_px), str(drawn_px))
+win_px = _nitro_px(img, 93, 12, eco.NITRO_IMG_CELL_H - 12)
+check(
+    "nitro png winner cell green",
+    win_px[1] > 180 and win_px[1] > win_px[0] + 80 and win_px[1] > win_px[2] + 40,
+    str(win_px),
+)
+bg_px = img.getpixel((2, 2))
+check("nitro png purple background", bg_px[2] > bg_px[1], str(bg_px))
+check("nitro png no Pillow fallback needed", hasattr(eco, "_nitro_render_png"))
+
 # ── Допуск: 30 минут в войсе с включённым микро ──────────────────────────────
 
 eco._stats_cache = None
@@ -425,8 +469,19 @@ asyncio.run(nv.submit_guess(i11, "14"))
 check("nitro wrong guess recorded", len(nv.guesses) == 1 and nv.guesses[0]["hit"] is False)
 check("nitro wrong guess charged", _nitro_bal(7, 11) == 70)
 check("nitro wrong guess drawn", nv.drawn == {14})
-check("nitro wrong guess grey in embed", "\x1b[0;90;100m 14 \x1b[0m" in i11.response.kw["embed"].description)
 check("nitro wrong guess view stays", i11.response.kw["view"] is nv)
+check(
+    "nitro embed shows png grid",
+    i11.response.kw["embed"].image.url == "attachment://nitro_grid.png",
+    str(i11.response.kw["embed"].image.url),
+)
+check(
+    "nitro edit attaches png file",
+    len(i11.response.kw.get("attachments", [])) == 1
+    and i11.response.kw["attachments"][0].filename == eco.NITRO_IMAGE_NAME,
+    str(i11.response.kw.get("attachments")),
+)
+check("nitro png embed has no ansi grid", "```ansi" not in i11.response.kw["embed"].description)
 saved = eco.load(eco.ECONOMY_FILE, {})["7"]
 check("nitro game counted once", saved["11"]["today"]["games"] == 1)
 check("nitro pot counts attempts", nv.pot() == 30)
@@ -469,11 +524,39 @@ check(
     "Победитель — <@11> · попытка 4 · число 93" in kw["embed"].description,
     kw["embed"].description[:160],
 )
-check("nitro final embed shows green winner", "\x1b[1;30;42m 93 \x1b[0m" in kw["embed"].description)
-check("nitro final embed greys misses", "\x1b[0;90;100m 14 \x1b[0m" in kw["embed"].description)
+check(
+    "nitro final embed shows png grid",
+    kw["embed"].image.url == "attachment://nitro_grid.png",
+    str(kw["embed"].image.url),
+)
+check(
+    "nitro final edit attaches png file",
+    len(kw.get("attachments", [])) == 1
+    and kw["attachments"][0].filename == eco.NITRO_IMAGE_NAME,
+    str(kw.get("attachments")),
+)
 check("nitro final embed has footer", "Завершено" in (kw["embed"].footer.text or ""))
 check("nitro final embed no CJK", not re.search(r"[\u3000-\u9fff]", kw["embed"].description))
-check("nitro final shows finished", "Завершено" not in kw["embed"].description)  # плашка — кнопка
+check("nitro final embed has prize line", "💰 Забрал банк" in kw["embed"].description)
+
+# Если Pillow нет/упал — запасной ANSI-вариант прямо в тексте, без вложений.
+_saved_png = eco._nitro_render_png
+
+
+def _nitro_png_boom(*args, **kwargs):
+    raise ImportError("no pillow in test")
+
+
+eco._nitro_render_png = _nitro_png_boom
+try:
+    fb_embed, fb_files = nv.render()
+finally:
+    eco._nitro_render_png = _saved_png
+check("nitro fallback no files", fb_files == [])
+check("nitro fallback no image", fb_embed.image.url is None)
+check("nitro fallback ansi winner green", "\x1b[1;30;42m 93 \x1b[0m" in fb_embed.description)
+check("nitro fallback ansi misses grey", "\x1b[0;90;100m 14 \x1b[0m" in fb_embed.description)
+check("nitro fallback keeps header", "Победитель — <@11>" in fb_embed.description)
 
 # После победы попытки и таймаут ничего не меняют.
 ilate = _NitroInter(22)

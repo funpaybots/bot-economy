@@ -411,16 +411,19 @@ def _nitro_bal(guild_id, user_id):
     return eco.load(eco.ECONOMY_FILE, {})[str(guild_id)][str(user_id)]["balance"]
 
 
-check("nitro random winning in range", 1 <= eco.NitroView(1, 2, 10).winning <= 100)
+check("nitro random winning in range", 1 <= eco.NitroView(1, 2, winning=10).winning <= 100)
 
-eco.save(eco.ECONOMY_FILE, {"7": {"11": {"balance": 100}, "22": {"balance": 100}, "33": {"balance": 10}}})
-nv = eco.NitroView(7, 11, 30, winning=93)
+eco.save(
+    eco.ECONOMY_FILE,
+    {"7": {"11": {"balance": 100}, "22": {"balance": 100}, "33": {"balance": 0}}},
+)
+nv = eco.NitroView(7, 22, "Discord Nitro 1 месяц", winning=93)
 check("nitro view three buttons", len(nv.children) == 3)
-check("nitro host not charged on create", _nitro_bal(7, 11) == 100)
+check("nitro prize stored", nv.prize == "Discord Nitro 1 месяц")
 check("nitro initial state open", nv.state == "open" and nv.winning == 93)
 
 # Без допуска кнопка «Угадать» не пускает и не открывает модалку.
-inter11 = _NitroInter(11, "host")
+inter11 = _NitroInter(11, "guest")
 asyncio.run(_nitro_call(nv.guess, inter11))
 check(
     "nitro guess blocked without voice",
@@ -434,9 +437,9 @@ asyncio.run(_nitro_call(nv.my_time, inter_time))
 check("nitro my time shows progress", "из 30" in inter_time.response.sent[-1]["content"])
 
 # Допуск выдан — кнопка открывает модалку ввода числа.
-_grant_voice(7, 11)
-_grant_voice(7, 22)
-inter11 = _NitroInter(11, "host")
+for uid in (11, 22, 33):
+    _grant_voice(7, uid)
+inter11 = _NitroInter(11, "guest")
 asyncio.run(_nitro_call(nv.guess, inter11))
 check(
     "nitro eligible opens modal",
@@ -448,26 +451,16 @@ inter_time = _NitroInter(11)
 asyncio.run(_nitro_call(nv.my_time, inter_time))
 check("nitro my time eligible", "в допуске" in inter_time.response.sent[-1]["content"])
 
-# Невалидный ввод не списывает монеты.
+# Невалидный ввод не записывается.
 for bad in ("abc", "0", "101", ""):
     ib = _NitroInter(11)
     asyncio.run(nv.submit_guess(ib, bad))
-    check(f"nitro invalid guess {bad!r} rejected", len(nv.guesses) == 0 and _nitro_bal(7, 11) == 100)
+    check(f"nitro invalid guess {bad!r} rejected", len(nv.guesses) == 0)
 
-# Без денег не пускает, даже если допуск есть.
-_grant_voice(7, 33)
-ibroke = _NitroInter(33)
-asyncio.run(nv.submit_guess(ibroke, 50))
-check(
-    "nitro broke user refused",
-    len(nv.guesses) == 0 and _nitro_bal(7, 33) == 10 and bool(ibroke.response.sent),
-)
-
-# Промах: монеты списаны, клетка серая, счётчик игр +1.
+# Промах: клетка серая, розыгрыш идёт дальше, монеты не трогаются.
 i11 = _NitroInter(11)
 asyncio.run(nv.submit_guess(i11, "14"))
 check("nitro wrong guess recorded", len(nv.guesses) == 1 and nv.guesses[0]["hit"] is False)
-check("nitro wrong guess charged", _nitro_bal(7, 11) == 70)
 check("nitro wrong guess drawn", nv.drawn == {14})
 check("nitro wrong guess view stays", i11.response.kw["view"] is nv)
 check(
@@ -482,47 +475,39 @@ check(
     str(i11.response.kw.get("attachments")),
 )
 check("nitro png embed has no ansi grid", "```ansi" not in i11.response.kw["embed"].description)
-saved = eco.load(eco.ECONOMY_FILE, {})["7"]
-check("nitro game counted once", saved["11"]["today"]["games"] == 1)
-check("nitro pot counts attempts", nv.pot() == 30)
+check("nitro lobby embed shows prize", "Discord Nitro 1 месяц" in i11.response.kw["embed"].description)
+check("nitro wrong guess free", _nitro_bal(7, 11) == 100)
 
 # Повторно уже вычеркнутое число не принимается.
 ibad = _NitroInter(11)
 asyncio.run(nv.submit_guess(ibad, 14))
 check(
     "nitro drawn cell rejected",
-    len(nv.guesses) == 1 and _nitro_bal(7, 11) == 70 and "уже вычеркнуто" in ibad.response.sent[-1]["content"],
+    len(nv.guesses) == 1 and "уже вычеркнуто" in ibad.response.sent[-1]["content"],
 )
 
-# Второй игрок тоже пробует и промахивается.
-i22 = _NitroInter(22, "guest")
-asyncio.run(nv.submit_guess(i22, 55))
-check("nitro second player charged", _nitro_bal(7, 22) == 70 and len(nv.guesses) == 2)
-check("nitro pot doubles", nv.pot() == 60)
+# Игрок с нулевым балансом тоже участвует — розыгрыш бесплатный.
+i33 = _NitroInter(33, "zero")
+asyncio.run(nv.submit_guess(i33, 55))
+check("nitro broke participant allowed", len(nv.guesses) == 2 and _nitro_bal(7, 33) == 0)
 
-# Ещё промах хозяина — и победный ввод.
-i11b = _NitroInter(11)
-asyncio.run(nv.submit_guess(i11b, 70))
+# Победный ввод: приз победителю, хозяин-админ указан, монеты не тронуты.
 i11c = _NitroInter(11)
 asyncio.run(nv.submit_guess(i11c, 93))
 check("nitro winning guess finishes", nv.state == "done" and nv.winner is not None)
 check("nitro winner is guesser", nv.winner["user_id"] == 11 and nv.winner["number"] == 93)
-check("nitro win pot", nv.pot() == 120)
-check("nitro winner takes pot", _nitro_bal(7, 11) == 130, str(_nitro_bal(7, 11)))
-check("nitro loser keeps loss", _nitro_bal(7, 22) == 70)
-after = eco.load(eco.ECONOMY_FILE, {})["7"]
-check(
-    "nitro game counted for both",
-    after["11"]["today"]["games"] == 1 and after["22"]["today"]["games"] == 1,
-    f"{after['11']['today']['games']}/{after['22']['today']['games']}",
-)
+check("nitro win attempt number", nv.winner["no"] == 3, str(nv.winner["no"]))
 kw = i11c.response.kw or {}
 check("nitro win edits with finished view", isinstance(kw.get("view"), eco.NitroFinishedView))
 check("nitro win pings winner", "<@11>" in (kw.get("content") or ""))
 check(
     "nitro final embed header",
-    "Победитель — <@11> · попытка 4 · число 93" in kw["embed"].description,
+    "Победитель — <@11> · попытка 3 · число 93" in kw["embed"].description,
     kw["embed"].description[:160],
+)
+check(
+    "nitro final embed shows prize and admin",
+    "Discord Nitro 1 месяц" in kw["embed"].description and "<@22>" in kw["embed"].description,
 )
 check(
     "nitro final embed shows png grid",
@@ -537,7 +522,13 @@ check(
 )
 check("nitro final embed has footer", "Завершено" in (kw["embed"].footer.text or ""))
 check("nitro final embed no CJK", not re.search(r"[\u3000-\u9fff]", kw["embed"].description))
-check("nitro final embed has prize line", "💰 Забрал банк" in kw["embed"].description)
+saved_eco = eco.load(eco.ECONOMY_FILE, {})["7"]
+check(
+    "nitro giveaway does not touch coins",
+    saved_eco["11"]["balance"] == 100
+    and saved_eco["22"]["balance"] == 100
+    and saved_eco["33"]["balance"] == 0,
+)
 
 # Если Pillow нет/упал — запасной ANSI-вариант прямо в тексте, без вложений.
 _saved_png = eco._nitro_render_png
@@ -559,50 +550,60 @@ check("nitro fallback ansi misses grey", "\x1b[0;90;100m 14 \x1b[0m" in fb_embed
 check("nitro fallback keeps header", "Победитель — <@11>" in fb_embed.description)
 
 # После победы попытки и таймаут ничего не меняют.
-ilate = _NitroInter(22)
+ilate = _NitroInter(33)
 asyncio.run(nv.submit_guess(ilate, 1))
-check("nitro guess after finish rejected", len(nv.guesses) == 4 and _nitro_bal(7, 22) == 70)
+check("nitro guess after finish rejected", len(nv.guesses) == 3 and nv.state == "done")
 asyncio.run(nv.on_timeout())
-check("nitro timeout after done no refund", _nitro_bal(7, 11) == 130 and nv.state == "done")
+check("nitro timeout after done no-op", nv.state == "done")
 
-# Закрытие хозяином возвращает монеты всем, кто успел попробовать.
-eco.save(eco.ECONOMY_FILE, {"8": {"11": {"balance": 100}, "22": {"balance": 100}}})
+# Закрытие хозяином: только хозяин, картинка убирается.
+cv = eco.NitroView(8, 22, "Дискорд Ни́тро", winning=93)
 _grant_voice(8, 11)
-_grant_voice(8, 22)
-cv = eco.NitroView(8, 11, 30, winning=93)
-asyncio.run(cv.submit_guess(_NitroInter(11, "host"), 55))
-asyncio.run(cv.submit_guess(_NitroInter(22, "guest"), 14))
-check("nitro cancel setup charged", _nitro_bal(8, 11) == 70 and _nitro_bal(8, 22) == 70)
-icancel = _NitroInter(22)
+asyncio.run(cv.submit_guess(_NitroInter(11, "guest"), 14))
+icancel = _NitroInter(11)
 asyncio.run(_nitro_call(cv.cancel, icancel))
 check(
     "nitro non-host cannot cancel",
     cv.state == "open" and "хозяин" in icancel.response.sent[-1]["content"],
 )
-asyncio.run(_nitro_call(cv.cancel, _NitroInter(11, "host")))
+ihost = _NitroInter(22, "admin")
+asyncio.run(_nitro_call(cv.cancel, ihost))
 check("nitro cancel state", cv.state == "cancelled")
-check(
-    "nitro cancel refunds all",
-    _nitro_bal(8, 11) == 100 and _nitro_bal(8, 22) == 100,
-    f"{_nitro_bal(8, 11)}/{_nitro_bal(8, 22)}",
-)
+check("nitro cancel removes image", ihost.response.kw.get("attachments") == [])
+check("nitro cancel view none", ihost.response.kw.get("view") is None)
+check("nitro cancel embed text", "закрыт" in ihost.response.kw["embed"].description)
 
-# Таймаут без победы возвращает монеты и гасит кнопки.
-eco.save(eco.ECONOMY_FILE, {"9": {"11": {"balance": 100}, "22": {"balance": 100}}})
-_grant_voice(9, 11)
-_grant_voice(9, 22)
-tv = eco.NitroView(9, 11, 30, winning=93)
-asyncio.run(tv.submit_guess(_NitroInter(11, "host"), 55))
-asyncio.run(tv.submit_guess(_NitroInter(22, "guest"), 14))
-check("nitro timeout setup charged", _nitro_bal(9, 11) == 70 and _nitro_bal(9, 22) == 70)
+
+class _NitroMsg:
+    def __init__(self):
+        self.kw = None
+
+    async def edit(self, **kw):
+        self.kw = kw
+
+
+# Таймаут без победы закрывает розыгрыш и гасит кнопки.
+tv = eco.NitroView(9, 22, "Дискорд Ни́тро", winning=93)
+tv.message = _NitroMsg()
 asyncio.run(tv.on_timeout())
 check("nitro timeout state", tv.state == "timeout")
-check("nitro timeout refunds all", _nitro_bal(9, 11) == 100 and _nitro_bal(9, 22) == 100)
 check("nitro timeout disables buttons", all(c.disabled for c in tv.children))
+check("nitro timeout removes image", tv.message.kw.get("attachments") == [])
+check("nitro timeout view none", tv.message.kw.get("view") is None)
+check("nitro timeout text", "Время вышло" in tv.message.kw["embed"].description)
+tv.message.kw = None
 asyncio.run(tv.on_timeout())
-check("nitro timeout no double refund", _nitro_bal(9, 11) == 100 and _nitro_bal(9, 22) == 100)
+check("nitro timeout no double edit", tv.message.kw is None)
 
-check("nitro registered command", "nitro" in {c.name for c in eco.Economy.__cog_app_commands__})
+# Команда: только админ, параметр — приз (ставки больше нет).
+nitro_cmd = next(c for c in eco.Economy.__cog_app_commands__ if c.name == "nitro")
+check("nitro registered command", nitro_cmd is not None)
+check(
+    "nitro command params",
+    [p.name for p in nitro_cmd.parameters] == ["prize"],
+    str([p.name for p in nitro_cmd.parameters]),
+)
+check("nitro command admin-only", len(nitro_cmd.checks) >= 1)
 
 print()
 if failed:

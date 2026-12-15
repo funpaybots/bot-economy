@@ -34,7 +34,7 @@ CASES = [
     (eco.TicTacToeChallengeView, (1, 2, 3, 10)),
     (eco.PvpBlackjackView, (1, 10, 2, 3)),
     (eco.PvpBlackjackChallengeView, (1, 2, 3, 10)),
-    (eco.NitroView, (1, 2, 10)),
+    (eco.NitroView, (1, 2, "Дискорд Ни́тро")),
     (eco.NitroFinishedView, ()),
 ]
 

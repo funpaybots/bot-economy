@@ -1079,7 +1079,7 @@ class Economy(commands.Cog):
             "📈 **/highlow ставка** — угадай, выше или ниже следующая карта\n\n"
             "⚔️ **/duel @ник ставка** — дуэль, победитель забирает банк\n"
             "⭕ **/ttt @ник ставка** — крестики-нолики, победитель забирает банк\n"
-            "🎁 **/nitro ставка** — Дискорд Ни́тро: угадай число на сетке 10×10 (допуск — 30 мин в войсе с микро), попал — забрал банк\n"
+            "🎁 **/nitro [приз]** — розыгрыш от админа: угадай число на сетке 10×10 (допуск — 30 мин в войсе с микро), угадал — забрал приз\n"
             "🎁 **/case** — кейс за монеты, внутри до x10\n"
             "🕵️ **/rob @ник** — ограбление, шанс 40%",
         )
@@ -1267,12 +1267,12 @@ class Economy(commands.Cog):
 
     @app_commands.command(
         name="nitro",
-        description="Дискорд Ни́тро: угадай число на сетке 10×10, допуск — 30 минут в войсе с микро",
+        description="Розыгрыш Discord Nitro: угадай число на сетке 10×10 (запуск — админ)",
     )
-    @app_commands.describe(bet="Цена одного билета")
-    @eco_only
-    async def nitro(self, interaction: discord.Interaction, bet: app_commands.Range[int, 1]):
-        await play_nitro(interaction, bet)
+    @app_commands.describe(prize="Что разыгрываем (по умолчанию — Дискорд Ни́тро)")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def nitro(self, interaction: discord.Interaction, prize: str = None):
+        await play_nitro(interaction, prize)
 
     # ── Магазин: настройка ────────────────────────────────────────────────
 
@@ -2962,7 +2962,8 @@ class TicTacToeChallengeView(TimeoutView):
 NITRO_ROWS = 10
 NITRO_COLS = 10
 NITRO_CELLS = NITRO_ROWS * NITRO_COLS
-NITRO_ROUND_SECONDS = 900        # 15 минут без активности — попытки возвращаются
+NITRO_ROUND_SECONDS = 30 * 60    # 30 минут — потом розыгрыш закрывается сам
+NITRO_DEFAULT_PRIZE = "Дискорд Ни́тро"
 NITRO_VOICE_NEED = 30 * 60       # допуск: 30 минут в войсе с включённым микро за сегодня
 
 # ANSI-цвета Discord (```ansi): рамка — неоновая пурпурная, серые плитки —
@@ -3310,43 +3311,32 @@ class NitroGuessModal(discord.ui.Modal, title="🎁 Угадай число"):
 
 
 class NitroView(TimeoutView):
-    """Сетка 10×10 со спрятанным числом: допущенные игроки угадывают клетки."""
+    """Розыгрыш Ни́тро: сетка 10×10 со спрятанным числом, допущенные игроки
+    угадывают клетки, кто попал — забирает приз."""
 
-    def __init__(self, guild_id: int, host_id: int, bet: int, layout=None, winning=None):
+    def __init__(self, guild_id: int, host_id: int, prize: str = NITRO_DEFAULT_PRIZE, layout=None, winning=None):
         super().__init__(timeout=NITRO_ROUND_SECONDS)
         self.guild_id = guild_id
         self.host_id = host_id
-        self.bet = bet
+        self.prize = prize or NITRO_DEFAULT_PRIZE
         self.layout = layout if layout is not None else _nitro_layout()
         self.winning = winning if winning is not None else random.randint(1, NITRO_CELLS)
         self.guesses = []
         self.drawn = set()
-        self.counted = set()
         self.winner = None
         self.state = "open"
         self.message = None
 
-    def pot(self) -> int:
-        return self.bet * len(self.guesses)
-
-    def refund_all(self) -> None:
-        """Возвращает стоимость всех сделанных попыток."""
-        if not self.guesses:
-            return
-        data = load(ECONOMY_FILE, {})
-        for guess in self.guesses:
-            acc = _acc_from(data, self.guild_id, guess["user_id"])
-            acc["balance"] += self.bet
-        save(ECONOMY_FILE, data)
-
     def render(self):
         """Собирает (embed, files): сетка PNG-картинкой, а если Pillow нет —
         запасной вариант текстовой ANSI-доской прямо в описании."""
-        cur = _currency(self.guild_id)
         if self.state == "done" and self.winner is not None:
             w = self.winner
             head = f"## 🏆 Победитель — <@{w['user_id']}> · попытка {w['no']} · число {w['number']}\n\n"
-            tail = f"\n\n💰 Забрал банк **{_fmt(self.pot())} {cur}** · попыток: **{len(self.guesses)}**"
+            tail = (
+                f"\n\n🎁 Приз: **{self.prize}** — <@{self.host_id}>, вручи победителю!\n"
+                f"Попыток всего: **{len(self.guesses)}**"
+            )
             color = 0x57F287
             footer = "Дискорд Ни́тро · сетка 10×10 · Завершено"
             grid_drawn, grid_winner = self.drawn, w["number"]
@@ -3359,18 +3349,17 @@ class NitroView(TimeoutView):
                 rows.insert(0, f"…и ещё **{len(self.guesses) - 15}** попыток")
             tries_text = "\n".join(rows) if rows else "попыток пока нет — будь первым"
             head = (
-                f"**Попытка: {_fmt(self.bet)} {cur}** · банк: **{_fmt(self.pot())} {cur}** · "
-                f"попыток: **{len(self.guesses)}/{NITRO_CELLS}**\n\n"
+                f"**🎁 Приз: {self.prize}** · попыток: **{len(self.guesses)}/{NITRO_CELLS}**\n\n"
             )
             tail = (
                 f"\n\n{tries_text}\n\n"
-                f"🎯 **Угадать число** — введи клетку с сетки. Не угадал — клетка серая "
-                f"и вычёркивается, угадал — зелёная и забираешь банк.\n"
-                f"Допуск: **30 минут** в войсе с включённым микро за сегодня.\n"
-                f"Хозяин стола <@{self.host_id}> может закрыть стол кнопкой ❌ — попытки вернутся."
+                f"🎯 **Угадать число** — введи клетку с сетки. Не угадал — клетка гаснет, "
+                f"угадал — забираешь приз.\n"
+                f"⏳ Допуск: **30 минут** в войсе с включённым микро за сегодня.\n"
+                f"Хозяин стола <@{self.host_id}> может закрыть розыгрыш кнопкой ❌."
             )
             color = 0x9B59B6
-            footer = "Дискорд Ни́тро · сетка 10×10 · призовой банк"
+            footer = "Дискорд Ни́тро · сетка 10×10 · розыгрыш"
             grid_drawn, grid_winner = self.drawn, None
 
         png = None
@@ -3384,7 +3373,7 @@ class NitroView(TimeoutView):
             body = head + tail.lstrip("\n")
         else:
             body = head + _nitro_grid_ansi(self.layout, drawn=grid_drawn, winner=grid_winner) + tail
-        e = _embed("🎁 Дискорд Ни́тро", body)
+        e = _embed("🎁 Розыгрыш Дискорд Ни́тро", body)
         e.color = color
         e.set_footer(text=footer)
         if png is not None:
@@ -3414,15 +3403,6 @@ class NitroView(TimeoutView):
                 f"Сначала просиди **30 минут** в войсе с включённым микро. "
                 f"Сегодня у тебя **{int(secs) // 60} мин** — осталось ещё "
                 f"**{left // 60} мин {left % 60} сек**.",
-                ephemeral=True,
-            )
-            return
-        cur = _currency(guild_id)
-        _, acc = _acc(guild_id, uid)
-        if acc["balance"] < self.bet:
-            await interaction.response.send_message(
-                f"Не хватает на попытку: нужно {_fmt(self.bet)} {cur}, "
-                f"у тебя {_fmt(acc['balance'])} {cur}.",
                 ephemeral=True,
             )
             return
@@ -3456,14 +3436,13 @@ class NitroView(TimeoutView):
             return
         if interaction.user.id != self.host_id:
             await interaction.response.send_message(
-                "Закрыть стол может только хозяин.", ephemeral=True
+                "Закрыть розыгрыш может только хозяин стола.", ephemeral=True
             )
             return
         self.state = "cancelled"
-        self.refund_all()
         self.stop()
         await interaction.response.edit_message(
-            embed=_embed("🎁 Дискорд Ни́тро", "Розыгрыш закрыт — монеты за попытки вернулись."),
+            embed=_embed("🎁 Розыгрыш Дискорд Ни́тро", "Розыгрыш закрыт — никто не угадал."),
             view=None,
             attachments=[],
         )
@@ -3493,22 +3472,7 @@ class NitroView(TimeoutView):
                 "Сначала просиди **30 минут** в войсе с включённым микро.", ephemeral=True
             )
             return
-        cur = _currency(self.guild_id)
-        data, acc = _acc(self.guild_id, uid)
-        if acc["balance"] < self.bet:
-            await interaction.response.send_message(
-                f"Не хватает на попытку: нужно {_fmt(self.bet)} {cur}, "
-                f"у тебя {_fmt(acc['balance'])} {cur}.",
-                ephemeral=True,
-            )
-            return
 
-        # Списываем и записываем попытку без await — две одновременные
-        # отправки не смогут затереть баланс друг друга.
-        acc["balance"] -= self.bet
-        if uid not in self.counted:
-            _bump(acc, "games")
-            self.counted.add(uid)
         hit = number == self.winning
         guess = {
             "no": len(self.guesses) + 1,
@@ -3520,10 +3484,8 @@ class NitroView(TimeoutView):
         if hit:
             self.state = "done"
             self.winner = guess
-            acc["balance"] += self.pot()
         else:
             self.drawn.add(number)
-        save(ECONOMY_FILE, data)
 
         if hit:
             self.stop()
@@ -3535,13 +3497,15 @@ class NitroView(TimeoutView):
         if self.state != "open":
             return
         self.state = "timeout"
-        self.refund_all()
         for child in self.children:
             child.disabled = True
         if self.message is not None:
             try:
                 await self.message.edit(
-                    embed=_embed("🎁 Дискорд Ни́тро", "Время вышло — монеты за попытки вернулись."),
+                    embed=_embed(
+                        "🎁 Розыгрыш Дискорд Ни́тро",
+                        "Время вышло — никто не угадал. Админ может запустить новый розыгрыш.",
+                    ),
                     view=None,
                     attachments=[],
                 )
@@ -3549,11 +3513,10 @@ class NitroView(TimeoutView):
                 pass
 
 
-async def play_nitro(interaction: discord.Interaction, bet: int):
-    if not await GameBase._check_bet(interaction, bet):
-        return
+async def play_nitro(interaction: discord.Interaction, prize=None):
     guild = interaction.guild
-    view = NitroView(guild.id, interaction.user.id, bet)
+    clean = " ".join(str(prize or "").split())[:80].strip()
+    view = NitroView(guild.id, interaction.user.id, clean or NITRO_DEFAULT_PRIZE)
     embed, files = view.render()
     await interaction.response.send_message(embed=embed, view=view, files=files)
     view.message = await interaction.original_response()

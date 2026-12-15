@@ -3012,11 +3012,11 @@ def _nitro_grid_ansi(layout, drawn=None, winner=None) -> str:
 
 
 NITRO_IMAGE_NAME = "nitro_grid.png"
-NITRO_IMG_CELL_W = 60
-NITRO_IMG_CELL_H = 46
-NITRO_IMG_GAP = 8
-NITRO_IMG_PAD = 26
-NITRO_IMG_HEADER = 88
+NITRO_IMG_CELL_W = 62
+NITRO_IMG_CELL_H = 48
+NITRO_IMG_GAP = 9
+NITRO_IMG_PAD = 28
+NITRO_IMG_HEADER = 118
 
 
 def _nitro_font(size: int):
@@ -3042,11 +3042,94 @@ def _nitro_font(size: int):
         return ImageFont.load_default()
 
 
-def _nitro_render_png(layout, drawn=None, winner=None) -> bytes:
-    """Сетка 10×10 PNG-картинкой: тёмно-фиолетовая карточка с шапкой,
-    светлые живые клетки, серые перечёркнутые промахи, зелёная клетка
-    победителя. Бросает ImportError, если Pillow нет."""
+def _nitro_gradient_text(draw, center_x: int, y: int, text: str, font, colors, spacing: int = 1):
+    """Текст с горизонтальным градиентом и разрядкой — для шапки."""
+    widths = [font.getlength(ch) for ch in text]
+    total = sum(widths) + spacing * max(0, len(text) - 1)
+    x = center_x - total / 2
+    stop = max(1, len(colors) - 1)
+    for i, ch in enumerate(text):
+        t = (x + widths[i] / 2 - (center_x - total / 2)) / max(1.0, total)
+        seg = min(stop - 1, int(t * stop))
+        local = t * stop - seg
+        c0, c1 = colors[seg], colors[seg + 1]
+        col = tuple(int(c0[k] + (c1[k] - c0[k]) * local) for k in range(3))
+        draw.text((x, y), ch, font=font, fill=col, anchor="lm")
+        x += widths[i] + spacing
+    return total
+
+
+def _nitro_sparkle(draw, cx, cy, r: float, fill):
+    """Четырёхлучевая звёздочка ✦."""
+    k = r * 0.24
+    pts = [
+        (cx, cy - r),
+        (cx + k, cy - k),
+        (cx + r, cy),
+        (cx + k, cy + k),
+        (cx, cy + r),
+        (cx - k, cy + k),
+        (cx - r, cy),
+        (cx - k, cy - k),
+    ]
+    draw.polygon(pts, fill=fill)
+
+
+def _nitro_gift_icon(draw, cx: float, cy: float, s: float):
+    """Подарок-иконка в шапке: коробка, крышка, лента и бантик."""
+    bw, bh = s * 0.92, s * 0.62
+    x0, y0 = cx - bw / 2, cy - bh / 2 + s * 0.14
+    draw.rounded_rectangle((x0, y0, x0 + bw, y0 + bh), radius=s * 0.12, fill=(255, 118, 214))
+    lw, lh = bw * 1.1, s * 0.26
+    lx0, ly0 = cx - lw / 2, y0 - lh * 0.62
+    draw.rounded_rectangle((lx0, ly0, lx0 + lw, ly0 + lh), radius=s * 0.11, fill=(255, 172, 238))
+    rw = max(3, s * 0.17)
+    draw.rectangle((cx - rw / 2, ly0, cx + rw / 2, y0 + bh), fill=(255, 240, 176))
+    bow_w = max(2, int(s * 0.1))
+    draw.ellipse(
+        (cx - s * 0.36, ly0 - s * 0.3, cx - s * 0.02, ly0 + s * 0.08),
+        outline=(255, 240, 176), width=bow_w,
+    )
+    draw.ellipse(
+        (cx + s * 0.02, ly0 - s * 0.3, cx + s * 0.36, ly0 + s * 0.08),
+        outline=(255, 240, 176), width=bow_w,
+    )
+
+
+def _nitro_tile(w: int, h: int, radius: int, top, bottom, outline, outline_w: int = 1):
+    """Плитка-клетка с вертикальным градиентом и обводкой (RGBA)."""
     from PIL import Image, ImageDraw
+
+    tile = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), radius=radius, fill=255)
+    grad = Image.new("RGBA", (w, h))
+    gd = ImageDraw.Draw(grad)
+    for yy in range(h):
+        t = yy / max(1, h - 1)
+        col = tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3)) + (255,)
+        gd.line([(0, yy), (w, yy)], fill=col)
+    tile.paste(grad, (0, 0), mask)
+    if outline is not None:
+        om = Image.new("L", (w, h), 0)
+        od = ImageDraw.Draw(om)
+        od.rounded_rectangle((0, 0, w - 1, h - 1), radius=radius, fill=255)
+        od.rounded_rectangle(
+            (outline_w, outline_w, w - 1 - outline_w, h - 1 - outline_w),
+            radius=max(1, radius - outline_w),
+            fill=0,
+        )
+        oimg = Image.new("RGBA", (w, h), tuple(outline) + (255,))
+        tile.paste(oimg, (0, 0), om)
+    return tile
+
+
+def _nitro_render_png(layout, drawn=None, winner=None) -> bytes:
+    """Сетка 10×10 PNG-карточкой: тёмно-фиолетовый градиент с неоновыми
+    пятнами и звёздами, подарок в шапке, объёмные плитки-клетки:
+    светлые живые, тёмные перечёркнутые промахи, светящаяся зелёная
+    клетка победителя. Бросает ImportError, если Pillow нет."""
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
     drawn = drawn or set()
     gap, cw, ch = NITRO_IMG_GAP, NITRO_IMG_CELL_W, NITRO_IMG_CELL_H
@@ -3056,39 +3139,124 @@ def _nitro_render_png(layout, drawn=None, winner=None) -> bytes:
     width = pad * 2 + board_w
     height = header + board_h + pad
 
-    img = Image.new("RGB", (width, height), "#160C30")
-    draw = ImageDraw.Draw(img)
-    top_rgb, bot_rgb = (46, 22, 96), (16, 9, 36)
-    for y in range(height):
-        t = y / max(1, height - 1)
-        rgb = tuple(int(top_rgb[i] + (bot_rgb[i] - top_rgb[i]) * t) for i in range(3))
-        draw.line([(0, y), (width, y)], fill=rgb)
+    # Фон: диагональный градиент + мягкие неоновые пятна через screen.
+    base = Image.new("RGB", (width, height), "#12082E")
+    bd = ImageDraw.Draw(base)
+    top_left, bot_right = (48, 20, 104), (14, 8, 34)
+    for yy in range(height):
+        for_x = yy / max(1, height - 1)
+        bd.line([(0, yy), (width, yy)], fill=tuple(
+            int(top_left[i] + (bot_right[i] - top_left[i]) * for_x) for i in range(3)
+        ))
+    gw, gh = max(1, width // 4), max(1, height // 4)
+    glow = Image.new("RGB", (gw, gh), (0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse((-gw * 0.35, -gh * 0.45, gw * 0.75, gh * 0.45), fill=(96, 48, 210))
+    gd.ellipse((gw * 0.62, -gh * 0.25, gw * 1.35, gh * 0.42), fill=(150, 40, 150))
+    gd.ellipse((-gw * 0.25, gh * 0.62, gw * 0.55, gh * 1.35), fill=(24, 108, 150))
+    gd.ellipse((gw * 0.5, gh * 0.7, gw * 1.25, gh * 1.4), fill=(86, 26, 170))
+    glow = glow.filter(ImageFilter.GaussianBlur(16)).resize((width, height), Image.BICUBIC)
+    base = ImageChops.screen(base, glow)
 
+    # Зелёное свечение под клеткой победителя.
+    if winner is not None and winner in layout:
+        idx = layout.index(winner)
+        wrow, wcol = divmod(idx, NITRO_COLS)
+        wx = pad + wcol * (cw + gap)
+        wy = header + wrow * (ch + gap)
+        wg = Image.new("RGB", (width, height), (0, 0, 0))
+        ImageDraw.Draw(wg).rounded_rectangle(
+            (wx - 7, wy - 7, wx + cw + 7, wy + ch + 7), radius=18, fill=(50, 220, 130)
+        )
+        wg = wg.filter(ImageFilter.GaussianBlur(11))
+        base = ImageChops.screen(base, wg)
+
+    # Звёзды и тонкая внешняя рамка на полупрозрачном слое.
+    deco = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    dd = ImageDraw.Draw(deco)
+    stars = [
+        (0.06, 0.05, 5), (0.17, 0.012, 3), (0.31, 0.05, 4), (0.69, 0.05, 4),
+        (0.83, 0.012, 3), (0.94, 0.05, 5), (0.04, 0.2, 3), (0.965, 0.19, 4),
+        (0.03, 0.48, 3), (0.972, 0.52, 3), (0.05, 0.77, 4), (0.955, 0.8, 4),
+        (0.1, 0.965, 3), (0.9, 0.965, 3), (0.5, 0.985, 2),
+    ]
+    for fx, fy, sr in stars:
+        _nitro_sparkle(dd, fx * width, fy * height, sr, (235, 220, 255, 120 if sr <= 3 else 175))
+    dd.rounded_rectangle(
+        (9, 9, width - 10, height - 10), radius=26, outline=(165, 115, 255, 105), width=2
+    )
+    img = Image.alpha_composite(base.convert("RGBA"), deco)
+    draw = ImageDraw.Draw(img)
+
+    # Шапка: подарок + градиентный заголовок + подпись + разделитель.
     title_font = _nitro_font(34)
-    num_font = _nitro_font(24)
-    draw.text((width // 2, 42), "✦  DISCORD NITRO  ✦", font=title_font, fill=(245, 225, 255), anchor="mm")
-    draw.line([(pad, header - 20), (width - pad, header - 20)], fill=(150, 92, 246), width=2)
+    sub_font = _nitro_font(13)
+    num_font = _nitro_font(25)
+    title_colors = [(255, 232, 255), (236, 150, 255), (180, 160, 255), (126, 240, 255)]
+    title_w = _nitro_gradient_text(
+        draw, width // 2, 50, "DISCORD NITRO", title_font, title_colors, spacing=2
+    )
+    left_edge = width // 2 - title_w / 2
+    _nitro_gift_icon(draw, left_edge - 34, 50, 34)
+    _nitro_sparkle(draw, left_edge - 76, 50, 7, (255, 226, 255, 230))
+    _nitro_sparkle(draw, width // 2 + title_w / 2 + 34, 50, 8, (170, 240, 255, 220))
+    _nitro_sparkle(draw, width // 2 + title_w / 2 + 62, 40, 4, (255, 200, 250, 200))
+    _nitro_gradient_text(
+        draw, width // 2, 86, "СЕТКА 10×10  ·  УГАДАЙ ЧИСЛО", sub_font,
+        [(186, 168, 235), (146, 134, 215)], spacing=1,
+    )
+    div_y = header - 12
+    div_w = width - pad * 2
+    div = Image.new("RGBA", (div_w, 2), (0, 0, 0, 0))
+    dv = ImageDraw.Draw(div)
+    for xx in range(div_w):
+        t = xx / max(1, div_w - 1)
+        fade = int(max(0.0, 1.0 - abs(t - 0.5) * 2) ** 0.8 * 190)
+        dv.point((xx, 0), fill=(176, 132, 255, fade))
+        dv.point((xx, 1), fill=(122, 92, 220, fade // 2))
+    img.alpha_composite(div, (pad, div_y))
+    draw = ImageDraw.Draw(img)
+
+    # Тени под плитками (одним слоем).
+    shadows = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shadows)
+    for row in range(NITRO_ROWS):
+        for col in range(NITRO_COLS):
+            x = pad + col * (cw + gap)
+            y = header + row * (ch + gap)
+            sd.rounded_rectangle((x + 1, y + 4, x + cw - 1, y + ch + 4), radius=11, fill=(4, 2, 12, 110))
+    img = Image.alpha_composite(img, shadows)
+    draw = ImageDraw.Draw(img)
+
+    # Шаблоны плиток: живая, промах с диагональю, победитель со звёздочкой.
+    radius = 11
+    alive_tile = _nitro_tile(cw, ch, radius, (252, 249, 255), (230, 220, 255), (214, 198, 255), 1)
+    drawn_tile = _nitro_tile(cw, ch, radius, (78, 70, 104), (48, 43, 68), (92, 84, 120), 1)
+    dtd = ImageDraw.Draw(drawn_tile)
+    dtd.line([(x1 := 14, 12), (cw - 14, ch - 12)], fill=(156, 148, 190, 225), width=4)
+    dtd.ellipse((x1 - 2, 10, x1 + 2, 14), fill=(156, 148, 190, 225))
+    dtd.ellipse((cw - 16, ch - 14, cw - 12, ch - 10), fill=(156, 148, 190, 225))
+    winner_tile = _nitro_tile(cw, ch, radius, (92, 245, 163), (32, 196, 104), (216, 255, 233), 3)
+    _nitro_sparkle(ImageDraw.Draw(winner_tile), cw - 12, 12, 5.5, (255, 255, 255, 235))
 
     for row in range(NITRO_ROWS):
         for col in range(NITRO_COLS):
             num = layout[row * NITRO_COLS + col]
             x = pad + col * (cw + gap)
             y = header + row * (ch + gap)
-            box = (x, y, x + cw, y + ch)
             cx, cy = x + cw / 2, y + ch / 2
             if winner is not None and num == winner:
-                draw.rounded_rectangle(box, radius=9, fill=(47, 211, 116), outline=(170, 255, 200), width=3)
-                draw.text((cx, cy), str(num), font=num_font, fill=(6, 48, 24), anchor="mm")
+                img.alpha_composite(winner_tile, (x, y))
+                draw.text((cx, cy), str(num), font=num_font, fill=(5, 52, 25), anchor="mm")
             elif num in drawn:
-                draw.rounded_rectangle(box, radius=9, fill=(56, 50, 78), outline=(84, 77, 112), width=1)
-                draw.line([(x + 11, y + 10), (x + cw - 11, y + ch - 10)], fill=(118, 111, 148), width=3)
-                draw.text((cx, cy), str(num), font=num_font, fill=(172, 166, 196), anchor="mm")
+                img.alpha_composite(drawn_tile, (x, y))
+                draw.text((cx, cy), str(num), font=num_font, fill=(182, 176, 208), anchor="mm")
             else:
-                draw.rounded_rectangle(box, radius=9, fill=(243, 238, 255), outline=(203, 184, 255), width=1)
-                draw.text((cx, cy), str(num), font=num_font, fill=(43, 27, 74), anchor="mm")
+                img.alpha_composite(alive_tile, (x, y))
+                draw.text((cx, cy), str(num), font=num_font, fill=(47, 28, 86), anchor="mm")
 
     out = io.BytesIO()
-    img.save(out, format="PNG", optimize=True)
+    img.convert("RGB").save(out, format="PNG", optimize=True)
     return out.getvalue()
 
 

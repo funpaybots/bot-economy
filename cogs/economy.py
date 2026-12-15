@@ -2964,10 +2964,11 @@ NITRO_CELLS = NITRO_ROWS * NITRO_COLS
 NITRO_ROUND_SECONDS = 900        # 15 минут без активности — попытки возвращаются
 NITRO_VOICE_NEED = 30 * 60       # допуск: 30 минут в войсе с включённым микро за сегодня
 
-# ANSI-цвета Discord (```ansi): серый — вычеркнуто, белый — ещё не угадано,
-# зелёный фон — победитель.
-NITRO_ELIM = "0;90"
-NITRO_ALIVE = "1;37"
+# ANSI-цвета Discord (```ansi): рамка — неоновая пурпурная, серые плитки —
+# вычеркнутые промахи, белые числа — ещё в игре, зелёная плитка — победитель.
+NITRO_FRAME = "0;95"
+NITRO_ELIM = "0;90;100"
+NITRO_ALIVE = "1;97"
 NITRO_WINNER = "1;30;42"
 
 
@@ -2979,24 +2980,33 @@ def _nitro_layout() -> list:
 
 
 def _nitro_grid_ansi(layout, drawn=None, winner=None) -> str:
-    """Сетка чисел для ANSI-блока Discord.
+    """Сетка чисел для ANSI-блока Discord — доска с рамкой и плитками.
 
-    Вычеркнутые (неверные) клетки серые, ещё не угаданные — белые,
-    угаданное победное число — чёрным на зелёном фоне.
+    Рамка пурпурная, вычеркнутые (неверные) клетки — серые плитки,
+    ещё не угаданные — белые числа на фоне, победное число — чёрным
+    на зелёной плитке.
     """
     drawn = drawn or set()
-    lines = []
+    reset = "\x1b[0m"
+    frame = f"\x1b[{NITRO_FRAME}m"
+    top = frame + "╭" + "┬".join("────" for _ in range(NITRO_COLS)) + "╮" + reset
+    mid = frame + "├" + "┼".join("────" for _ in range(NITRO_COLS)) + "┤" + reset
+    bot = frame + "╰" + "┴".join("────" for _ in range(NITRO_COLS)) + "╯" + reset
+    lines = [top]
     for row in range(NITRO_ROWS):
         cells = []
         for num in layout[row * NITRO_COLS:(row + 1) * NITRO_COLS]:
-            text = f"{num:>3}"
+            text = f"{num:>3} "
             if winner is not None and num == winner:
-                cells.append(f"\x1b[{NITRO_WINNER}m{text}\x1b[0m")
+                cells.append(f"\x1b[{NITRO_WINNER}m{text}{reset}")
             elif num in drawn:
-                cells.append(f"\x1b[{NITRO_ELIM}m{text}\x1b[0m")
+                cells.append(f"\x1b[{NITRO_ELIM}m{text}{reset}")
             else:
-                cells.append(f"\x1b[{NITRO_ALIVE}m{text}\x1b[0m")
-        lines.append(" ".join(cells))
+                cells.append(f"\x1b[{NITRO_ALIVE}m{text}{reset}")
+        lines.append(frame + "│" + reset + (frame + "│" + reset).join(cells) + frame + "│" + reset)
+        if row < NITRO_ROWS - 1:
+            lines.append(mid)
+    lines.append(bot)
     return "```ansi\n" + "\n".join(lines) + "\n```"
 
 
@@ -3084,12 +3094,13 @@ class NitroView(TimeoutView):
         if self.state == "done" and self.winner is not None:
             w = self.winner
             body = (
-                f"## Победитель — <@{w['user_id']}> · попытка {w['no']} · число {w['number']}\n\n"
+                f"## 🏆 Победитель — <@{w['user_id']}> · попытка {w['no']} · число {w['number']}\n\n"
                 f"{_nitro_grid_ansi(self.layout, drawn=self.drawn, winner=w['number'])}\n\n"
-                f"Забрал банк **{_fmt(self.pot())} {cur}** · попыток: **{len(self.guesses)}**"
+                f"💰 Забрал банк **{_fmt(self.pot())} {cur}** · попыток: **{len(self.guesses)}**"
             )
             e = _embed("🎁 Дискорд Ни́тро", body)
             e.color = 0x57F287
+            e.set_footer(text="Дискорд Ни́тро · сетка 10×10 · Завершено")
             return e
 
         rows = [
@@ -3109,7 +3120,10 @@ class NitroView(TimeoutView):
             f"Допуск: **30 минут** в войсе с включённым микро за сегодня.\n"
             f"Хозяин стола <@{self.host_id}> может закрыть стол кнопкой ❌ — попытки вернутся."
         )
-        return _embed("🎁 Дискорд Ни́тро", body)
+        e = _embed("🎁 Дискорд Ни́тро", body)
+        e.color = 0x9B59B6
+        e.set_footer(text="Дискорд Ни́тро · сетка 10×10 · призовой банк")
+        return e
 
     async def _open_modal_if_allowed(self, interaction: discord.Interaction):
         guild_id = self.guild_id

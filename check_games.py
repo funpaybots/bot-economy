@@ -220,28 +220,42 @@ check("nitro layout has 100 unique numbers", len(layout) == 100 and sorted(layou
 grid = eco._nitro_grid_ansi(layout)
 grid_lines = grid.split("\n")
 check("nitro grid is ansi block", grid_lines[0] == "```ansi" and grid_lines[-1] == "```")
-check("nitro grid 10 rows", len(grid_lines) == 12, str(len(grid_lines)))
+grid_body = grid_lines[1:-1]
+check(
+    "nitro grid framed board 21 lines",
+    len(grid_body) == 21,
+    str(len(grid_body)),
+)
 check(
     "nitro grid aligned",
-    all(len(_plain(line)) == 39 for line in grid_lines[1:-1]),
-    str([len(_plain(line)) for line in grid_lines[1:-1]]),
+    all(len(_plain(line)) == 51 for line in grid_body),
+    str([len(_plain(line)) for line in grid_body]),
 )
-grid_numbers = sorted(int(x) for x in _plain("\n".join(grid_lines[1:-1])).split())
-check("nitro grid shows 1..100", grid_numbers == list(range(1, 101)))
-check("nitro grid starts with survivors white", "\x1b[1;37m" in grid and "\x1b[0;90m" not in grid)
+plain_body = [_plain(line) for line in grid_body]
+check(
+    "nitro grid rounded corners",
+    plain_body[0].startswith("╭") and plain_body[0].endswith("╮")
+    and plain_body[-1].startswith("╰") and plain_body[-1].endswith("╯"),
+)
+check("nitro grid borders count", plain_body[0].count("┬") == 9 and plain_body[-1].count("┴") == 9)
+check("nitro grid content rows have 11 bars", all(line.count("│") == 11 for line in plain_body[1::2]))
+check("nitro grid frame pink", "\x1b[0;95m╭" in grid and "\x1b[0;95m│" in grid)
+grid_numbers = sorted(int(x) for x in " ".join(plain_body).replace("│", " ").split() if x.isdigit())
+check("nitro grid shows 1..100", grid_numbers == list(range(1, 101)), str(len(grid_numbers)))
+check("nitro grid starts with survivors white", "\x1b[1;97m" in grid and "\x1b[0;90;100m" not in grid)
 
 active_grid = eco._nitro_grid_ansi(layout, drawn={14})
-check("nitro wrong guess grey", "\x1b[0;90m 14\x1b[0m" in active_grid)
-check("nitro other cells white", active_grid.count("\x1b[1;37m") == 99)
+check("nitro wrong guess grey tile", "\x1b[0;90;100m 14 \x1b[0m" in active_grid)
+check("nitro other cells white", active_grid.count("\x1b[1;97m") == 99)
 
 final_grid = eco._nitro_grid_ansi(layout, drawn={1, 2, 3}, winner=93)
-check("nitro winner green", "\x1b[1;30;42m 93\x1b[0m" in final_grid)
+check("nitro winner green tile", "\x1b[1;30;42m 93 \x1b[0m" in final_grid)
 check(
-    "nitro eliminated grey",
-    all(f"\x1b[0;90m{n:>3}\x1b[0m" in final_grid for n in (1, 2, 3)),
+    "nitro eliminated grey tiles",
+    all(f"\x1b[0;90;100m{n:>3} \x1b[0m" in final_grid for n in (1, 2, 3)),
 )
-check("nitro survivors white", final_grid.count("\x1b[1;37m") == 96)
-check("nitro winner not grey", "\x1b[0;90m 93\x1b[0m" not in final_grid)
+check("nitro survivors white", final_grid.count("\x1b[1;97m") == 96)
+check("nitro winner not grey", "\x1b[0;90;100m 93 \x1b[0m" not in final_grid)
 
 # ── Допуск: 30 минут в войсе с включённым микро ──────────────────────────────
 
@@ -411,7 +425,7 @@ asyncio.run(nv.submit_guess(i11, "14"))
 check("nitro wrong guess recorded", len(nv.guesses) == 1 and nv.guesses[0]["hit"] is False)
 check("nitro wrong guess charged", _nitro_bal(7, 11) == 70)
 check("nitro wrong guess drawn", nv.drawn == {14})
-check("nitro wrong guess grey in embed", "\x1b[0;90m 14\x1b[0m" in i11.response.kw["embed"].description)
+check("nitro wrong guess grey in embed", "\x1b[0;90;100m 14 \x1b[0m" in i11.response.kw["embed"].description)
 check("nitro wrong guess view stays", i11.response.kw["view"] is nv)
 saved = eco.load(eco.ECONOMY_FILE, {})["7"]
 check("nitro game counted once", saved["11"]["today"]["games"] == 1)
@@ -455,8 +469,9 @@ check(
     "Победитель — <@11> · попытка 4 · число 93" in kw["embed"].description,
     kw["embed"].description[:160],
 )
-check("nitro final embed shows green winner", "\x1b[1;30;42m 93\x1b[0m" in kw["embed"].description)
-check("nitro final embed greys misses", "\x1b[0;90m 14\x1b[0m" in kw["embed"].description)
+check("nitro final embed shows green winner", "\x1b[1;30;42m 93 \x1b[0m" in kw["embed"].description)
+check("nitro final embed greys misses", "\x1b[0;90;100m 14 \x1b[0m" in kw["embed"].description)
+check("nitro final embed has footer", "Завершено" in (kw["embed"].footer.text or ""))
 check("nitro final embed no CJK", not re.search(r"[\u3000-\u9fff]", kw["embed"].description))
 check("nitro final shows finished", "Завершено" not in kw["embed"].description)  # плашка — кнопка
 

@@ -595,6 +595,38 @@ tv.message.kw = None
 asyncio.run(tv.on_timeout())
 check("nitro timeout no double edit", tv.message.kw is None)
 
+# Лимит попыток: по 5 на человека за розыгрыш.
+lv = eco.NitroView(10, 22, "Дискорд Ни́тро", winning=77)
+_grant_voice(10, 11)
+for n in (1, 2, 3, 4, 5):
+    asyncio.run(lv.submit_guess(_NitroInter(11), n))
+check("nitro five tries counted", lv.user_tries(11) == 5 and len(lv.guesses) == 5)
+check("nitro no tries left", lv.tries_left(11) == 0)
+i6 = _NitroInter(11)
+asyncio.run(lv.submit_guess(i6, 6))
+check(
+    "nitro sixth try rejected",
+    len(lv.guesses) == 5 and "5" in i6.response.sent[-1]["content"],
+    str(i6.response.sent),
+)
+i6b = _NitroInter(11)
+asyncio.run(_nitro_call(lv.guess, i6b))
+check(
+    "nitro guess button blocked after 5",
+    i6b.response.modal is None and "попыток" in i6b.response.sent[-1]["content"],
+    str(i6b.response.sent),
+)
+_grant_voice(10, 33)
+asyncio.run(lv.submit_guess(_NitroInter(33), 6))
+check("nitro tries are per person", lv.user_tries(33) == 1 and len(lv.guesses) == 6)
+itime6 = _NitroInter(11)
+asyncio.run(_nitro_call(lv.my_time, itime6))
+check("nitro my time shows tries left", "0/5" in itime6.response.sent[-1]["content"])
+check(
+    "nitro lobby text shows try limit",
+    "5" in lv.render_embed().description and "попыток" in lv.render_embed().description,
+)
+
 # Право запуска: роль dev и выше (по позиции роли), админ — всегда.
 class _NitroRole:
     def __init__(self, name, position):

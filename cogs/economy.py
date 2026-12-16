@@ -2969,6 +2969,7 @@ NITRO_COLS = 10
 NITRO_CELLS = NITRO_ROWS * NITRO_COLS
 NITRO_ROUND_SECONDS = 30 * 60    # 30 минут — потом розыгрыш закрывается сам
 NITRO_DEFAULT_PRIZE = "Дискорд Ни́тро"
+NITRO_TRIES_PER_USER = 5         # попыток на человека за розыгрыш
 NITRO_VOICE_NEED = 30 * 60       # допуск: 30 минут в войсе с включённым микро за сегодня
 
 # ANSI-цвета Discord (```ansi): рамка — неоновая пурпурная, серые плитки —
@@ -3374,12 +3375,12 @@ class NitroView(TimeoutView):
                 rows.insert(0, f"…и ещё **{len(self.guesses) - 15}** попыток")
             tries_text = "\n".join(rows) if rows else "попыток пока нет — будь первым"
             head = (
-                f"**🎁 Приз: {self.prize}** · попыток: **{len(self.guesses)}/{NITRO_CELLS}**\n\n"
+                f"**🎁 Приз: {self.prize}** · попыток: **{len(self.guesses)}** · у каждого до **{NITRO_TRIES_PER_USER}**\n\n"
             )
             tail = (
                 f"\n\n{tries_text}\n\n"
                 f"🎯 **Угадать число** — введи клетку с сетки. Не угадал — клетка гаснет, "
-                f"угадал — забираешь приз.\n"
+                f"угадал — забираешь приз. У каждого **{NITRO_TRIES_PER_USER}** попыток.\n"
                 f"⏳ Допуск: **30 минут** в войсе с включённым микро за сегодня.\n"
                 f"Хозяин стола <@{self.host_id}> может закрыть розыгрыш кнопкой ❌."
             )
@@ -3418,9 +3419,23 @@ class NitroView(TimeoutView):
             kw["attachments"] = files
         await interaction.response.edit_message(**kw)
 
+    def user_tries(self, user_id: int) -> int:
+        """Сколько попыток человек уже потратил в этом розыгрыше."""
+        return sum(1 for g in self.guesses if g["user_id"] == user_id)
+
+    def tries_left(self, user_id: int) -> int:
+        return max(0, NITRO_TRIES_PER_USER - self.user_tries(user_id))
+
     async def _open_modal_if_allowed(self, interaction: discord.Interaction):
         guild_id = self.guild_id
         uid = interaction.user.id
+        if self.tries_left(uid) <= 0:
+            await interaction.response.send_message(
+                f"Ты использовал все **{NITRO_TRIES_PER_USER}** попыток в этом розыгрыше. "
+                f"Жди новый стол.",
+                ephemeral=True,
+            )
+            return
         secs = _nitro_voice_seconds(guild_id, uid)
         if secs < NITRO_VOICE_NEED:
             left = max(0, int(NITRO_VOICE_NEED - secs))
@@ -3444,13 +3459,15 @@ class NitroView(TimeoutView):
     async def my_time(self, interaction: discord.Interaction, button: discord.ui.Button):
         secs = _nitro_voice_seconds(self.guild_id, interaction.user.id)
         mins = int(secs) // 60
+        left = self.tries_left(interaction.user.id)
+        tries = f"Попыток осталось: **{left}/{NITRO_TRIES_PER_USER}**."
         if secs >= NITRO_VOICE_NEED:
-            text = f"✅ Ты в допуске: **{mins} мин** в войсе с включённым микро за сегодня."
+            text = f"✅ Ты в допуске: **{mins} мин** в войсе с включённым микро за сегодня. {tries}"
         else:
-            left = max(0, int(NITRO_VOICE_NEED - secs))
+            left_sec = max(0, int(NITRO_VOICE_NEED - secs))
             text = (
                 f"⏳ В войсе с включённым микро: **{mins} мин** из 30. "
-                f"Осталось ещё **{left // 60} мин {left % 60} сек**."
+                f"Осталось ещё **{left_sec // 60} мин {left_sec % 60} сек**. {tries}"
             )
         await interaction.response.send_message(text, ephemeral=True)
 
@@ -3491,6 +3508,13 @@ class NitroView(TimeoutView):
             )
             return
         uid = interaction.user.id
+        if self.tries_left(uid) <= 0:
+            await interaction.response.send_message(
+                f"Ты использовал все **{NITRO_TRIES_PER_USER}** попыток в этом розыгрыше. "
+                f"Жди новый стол.",
+                ephemeral=True,
+            )
+            return
         secs = _nitro_voice_seconds(self.guild_id, uid)
         if secs < NITRO_VOICE_NEED:
             await interaction.response.send_message(

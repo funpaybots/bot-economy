@@ -595,7 +595,79 @@ tv.message.kw = None
 asyncio.run(tv.on_timeout())
 check("nitro timeout no double edit", tv.message.kw is None)
 
-# Команда: только админ, параметр — приз (ставки больше нет).
+# Право запуска: роль dev и выше (по позиции роли), админ — всегда.
+class _NitroRole:
+    def __init__(self, name, position):
+        self.name = name
+        self.position = position
+
+
+class _NitroPerms:
+    def __init__(self, administrator=False):
+        self.administrator = administrator
+
+
+class _NitroMember:
+    def __init__(self, uid, top_role, administrator=False):
+        self.id = uid
+        self.top_role = top_role
+        self.guild_permissions = _NitroPerms(administrator)
+
+
+class _NitroGuild:
+    def __init__(self, roles):
+        self.roles = roles
+
+
+class _NitroHostInter:
+    def __init__(self, guild, member):
+        self.guild = guild
+        self.user = member
+        self.response = _NitroResp()
+
+
+dev_role = _NitroRole("dev", 10)
+roles = [_NitroRole("everyone", 0), _NitroRole("moder", 5), dev_role, _NitroRole("admin", 20)]
+guild = _NitroGuild(roles)
+low_role = _NitroRole("guest", 3)
+high_role = _NitroRole("admin", 20)
+
+check(
+    "nitro host dev role allowed",
+    eco._nitro_can_host(_NitroHostInter(guild, _NitroMember(1, dev_role))),
+)
+check(
+    "nitro host above dev allowed",
+    eco._nitro_can_host(_NitroHostInter(guild, _NitroMember(2, high_role))),
+)
+check(
+    "nitro host below dev denied",
+    not eco._nitro_can_host(_NitroHostInter(guild, _NitroMember(3, low_role))),
+)
+check(
+    "nitro host admin always allowed",
+    eco._nitro_can_host(
+        _NitroHostInter(guild, _NitroMember(4, low_role, administrator=True))
+    ),
+)
+check(
+    "nitro host dev role case-insensitive",
+    eco._nitro_can_host(
+        _NitroHostInter(_NitroGuild([_NitroRole(" Dev ", 4)]), _NitroMember(5, dev_role))
+    ),
+)
+check(
+    "nitro host no dev role denied",
+    not eco._nitro_can_host(
+        _NitroHostInter(_NitroGuild([_NitroRole("moder", 5)]), _NitroMember(6, high_role))
+    ),
+)
+check(
+    "nitro host dm denied",
+    not eco._nitro_can_host(_NitroHostInter(None, _NitroMember(7, dev_role))),
+)
+
+# Команда: параметр — приз (ставки больше нет), права проверяются внутри.
 nitro_cmd = next(c for c in eco.Economy.__cog_app_commands__ if c.name == "nitro")
 check("nitro registered command", nitro_cmd is not None)
 check(
@@ -603,7 +675,22 @@ check(
     [p.name for p in nitro_cmd.parameters] == ["prize"],
     str([p.name for p in nitro_cmd.parameters]),
 )
-check("nitro command admin-only", len(nitro_cmd.checks) >= 1)
+check("nitro command has no admin decorator", len(nitro_cmd.checks) == 0)
+check("nitro command description mentions dev", "dev" in nitro_cmd.description)
+
+# Отказ: ephemeral-сообщение, стол не создаётся.
+deny_inter = _NitroHostInter(guild, _NitroMember(3, low_role))
+_nitro_cog = eco.Economy(object())
+asyncio.run(nitro_cmd.callback(_nitro_cog, deny_inter))
+check(
+    "nitro command denies below dev",
+    len(deny_inter.response.sent) == 1
+    and "dev" in deny_inter.response.sent[-1]["content"]
+    and deny_inter.response.sent[-1].get("ephemeral") is True,
+    str(deny_inter.response.sent),
+)
+check("nitro denied no modal", deny_inter.response.modal is None)
+
 
 print()
 if failed:

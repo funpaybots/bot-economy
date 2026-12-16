@@ -1079,7 +1079,7 @@ class Economy(commands.Cog):
             "📈 **/highlow ставка** — угадай, выше или ниже следующая карта\n\n"
             "⚔️ **/duel @ник ставка** — дуэль, победитель забирает банк\n"
             "⭕ **/ttt @ник ставка** — крестики-нолики, победитель забирает банк\n"
-            "🎁 **/nitro [приз]** — розыгрыш от админа: угадай число на сетке 10×10 (допуск — 30 мин в войсе с микро), угадал — забрал приз\n"
+            "🎁 **/nitro [приз]** — розыгрыш Ни́тро (запуск — dev и выше): угадай число на сетке 10×10 (допуск — 30 мин в войсе с микро), угадал — забрал приз\n"
             "🎁 **/case** — кейс за монеты, внутри до x10\n"
             "🕵️ **/rob @ник** — ограбление, шанс 40%",
         )
@@ -1267,11 +1267,16 @@ class Economy(commands.Cog):
 
     @app_commands.command(
         name="nitro",
-        description="Розыгрыш Discord Nitro: угадай число на сетке 10×10 (запуск — админ)",
+        description="Розыгрыш Discord Nitro: угадай число на сетке 10×10 (запуск — dev и выше)",
     )
     @app_commands.describe(prize="Что разыгрываем (по умолчанию — Дискорд Ни́тро)")
-    @app_commands.checks.has_permissions(administrator=True)
     async def nitro(self, interaction: discord.Interaction, prize: str = None):
+        if not _nitro_can_host(interaction):
+            await interaction.response.send_message(
+                "Запускать розыгрыш может только роль **dev** и выше (или админ).",
+                ephemeral=True,
+            )
+            return
         await play_nitro(interaction, prize)
 
     # ── Магазин: настройка ────────────────────────────────────────────────
@@ -3277,6 +3282,26 @@ def _nitro_voice_seconds(guild_id: int, user_id: int) -> float:
 def _nitro_eligible(guild_id: int, user_id: int) -> bool:
     """Допуск к «Ни́тро»: 30 минут в войсе с включённым микро за сегодня."""
     return _nitro_voice_seconds(guild_id, user_id) >= NITRO_VOICE_NEED
+
+
+NITRO_HOST_ROLE = "dev"
+
+
+def _nitro_can_host(interaction: discord.Interaction) -> bool:
+    """Запускать розыгрыш может админ или роль dev и выше по позиции."""
+    guild = interaction.guild
+    member = interaction.user
+    perms = getattr(member, "guild_permissions", None)
+    if guild is None or perms is None:
+        return False
+    if getattr(perms, "administrator", False):
+        return True
+    dev_role = next(
+        (r for r in getattr(guild, "roles", []) if r.name.strip().lower() == NITRO_HOST_ROLE),
+        None,
+    )
+    top = getattr(member, "top_role", None)
+    return dev_role is not None and top is not None and top.position >= dev_role.position
 
 
 class NitroFinishedView(discord.ui.View):
